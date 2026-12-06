@@ -1,0 +1,28 @@
+# EditorConfig - 统一编码规范
+# https://editorconfig.org
+
+root = true
+
+[*]
+charset = utf-8-bom
+end_of_line = crlf
+indent_style = tab
+indent_size = 4
+trim_trailing_whitespace = true
+insert_final_newline = true
+
+[*.{cpp,h,hpp,c}]
+charset = utf-8-bom
+
+[*.{py,md,yml,yaml,json,cmake}]
+charset = utf-8
+indent_style = space
+indent_size = 4
+
+[CMakeLists.txt]
+charset = utf-8
+indent_style = space
+indent_size = 4
+
+[*.ts]
+charset = utf-8

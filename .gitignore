@@ -1,0 +1,114 @@
+# ===== 根目录白名单：未列出的根目录条目均为本地文件，不纳入版本控制 =====
+/*
+!/.gitignore
+!/.editorconfig
+!/CMakeLists.txt
+!/CMakePresets.json
+!/README.md
+!/README_MACOS.md
+!/NETWORK_MONITORING.md
+!/LICENSE
+!/src/
+!/tests/
+!/third_party/
+!/scripts/
+!/installer/
+!/docs/
+
+# ===== 构建目录 =====
+build/
+build*/
+out/
+_deps/
+Debug/
+Release/
+x64/
+*.dir/
+*_autogen/
+scripts/build/
+
+# ===== CMake / Qt 生成文件 =====
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+CMakeUserPresets.json
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.slnx
+*.sln
+Makefile
+.qt/
+*.qm
+moc_*.cpp
+ui_*.h
+qrc_*.cpp
+
+# ===== IDE 与语言服务缓存 =====
+.vs/
+*.ipch
+.cache/
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ===== AI 助手与编辑器工具状态 =====
+.trae/
+.claude/
+.kiro/
+.qoder/
+.codebuddy/
+.dbg/
+_gsdata_/
+
+# ===== Python =====
+.venv/
+__pycache__/
+.hypothesis/
+.pytest_cache/
+
+# ===== macOS / Xcode =====
+.DS_Store
+*.dSYM/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+
+# ===== 测试输出 =====
+Testing/
+.screenshots/
+
+# ===== 编译产物与调试信息 =====
+*.o
+*.obj
+*.exe
+*.app
+*.dylib
+*.so
+*.a
+*.lib
+*.pdb
+*.ilk
+
+# ===== 安装包与部署产物 =====
+/package/
+installer/packages/
+*.wixobj
+*.msi
+*.dmg
+*.mst
+
+# ===== OpenSSL Universal（由 installer/build_openssl_universal.sh 生成）=====
+openssl_universal/
+third_party/openssl-universal/
+
+# ===== 临时文件 =====
+*.tmp
+*.temp
+*.log
+*.lock
+*.docx

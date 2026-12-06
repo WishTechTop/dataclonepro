@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="68 124 376 264">
+  <defs>
+    <linearGradient id="dcp-purple" x1="172" y1="136" x2="172" y2="376" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C4B5FD"/>
+      <stop offset="100%" stop-color="#6D28D9"/>
+    </linearGradient>
+    <linearGradient id="dcp-orange" x1="340" y1="136" x2="340" y2="376" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDBA74"/>
+      <stop offset="100%" stop-color="#C2410C"/>
+    </linearGradient>
+    <linearGradient id="dcp-gray" x1="256" y1="136" x2="256" y2="376" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D1D5DB"/>
+      <stop offset="50%" stop-color="#9CA3AF"/>
+      <stop offset="100%" stop-color="#1F2937"/>
+    </linearGradient>
+  </defs>
+  <path d="M 162.3,148.7 Q 172,136 181.7,148.7 L 254.3,243.3 Q 264,256 254.3,268.7 L 181.7,363.3 Q 172,376 162.3,363.3 L 89.7,268.7 Q 80,256 89.7,243.3 Z" fill="url(#dcp-purple)"/>
+  <path d="M 330.3,148.7 Q 340,136 349.7,148.7 L 422.3,243.3 Q 432,256 422.3,268.7 L 349.7,363.3 Q 340,376 330.3,363.3 L 257.7,268.7 Q 248,256 257.7,243.3 Z" fill="url(#dcp-orange)"/>
+  <path d="M 246.3,148.7 Q 256,136 265.7,148.7 L 338.3,243.3 Q 348,256 338.3,268.7 L 265.7,363.3 Q 256,376 246.3,363.3 L 173.7,268.7 Q 164,256 173.7,243.3 Z" fill="url(#dcp-gray)"/>
+</svg>
