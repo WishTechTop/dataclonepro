@@ -29,6 +29,8 @@ class NotificationService;
 class LogViewDialog;
 class TaskRepository;
 class StatisticsService;
+class QSplashScreen;
+class CustomSplashScreen;
 
 class MainWindow : public QMainWindow
 {
@@ -40,6 +42,13 @@ public:
     
       
     void initializeAll(std::function<void(const QString&)> progressCallback = nullptr);
+
+      
+    QString startupFatalError() const { return m_startupFatalError; }
+
+      
+    static void showStartupFatalError(CustomSplashScreen& splash, const QString& message,
+                                      int holdMilliseconds = 15000);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -113,6 +122,8 @@ private:
     NotificationService* m_notificationService;
     
     bool m_smtpPasswordReadFailed = false;
+    
+    QString m_startupFatalError;
     StatisticsQueryDialog* m_statisticsQueryDialog;
     DbManagementDialog* m_dbManagementDialog;
     SettingsDialog* m_settingsDialog;

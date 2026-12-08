@@ -11,6 +11,14 @@
 #include <QSqlError>
 #include <QDebug>
 #include <QDateTime>
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <QStorageInfo>
+#include <QThread>
+#include <QCoreApplication>
+#include <QEventLoop>
+
+#include <limits>
 
 #include <algorithm>
 
@@ -39,6 +47,29 @@ void SchemaVersionManager::registerBuiltinMigrations()
 }
 
 
+
+namespace {
+
+
+
+QString shardRegistryDdl()
+{
+    return R"(
+        CREATE TABLE IF NOT EXISTS shard_registry (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_path TEXT NOT NULL UNIQUE,
+            file_name TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            file_size INTEGER DEFAULT 0,
+            is_active INTEGER DEFAULT 0,
+            is_missing INTEGER DEFAULT 0,
+            is_write_terminated INTEGER DEFAULT 0,
+            last_checked_at TEXT
+        )
+    )";
+}
+
+} 
 
 QStringList SchemaVersionManager::getCreateTableStatements(DatabaseType type) const
 {
@@ -76,6 +107,9 @@ QStringList SchemaVersionManager::getCreateTableStatements(DatabaseType type) co
             created_at TEXT DEFAULT (datetime('now'))
         )
     )";
+
+        
+        statements << shardRegistryDdl();
         break;
 
     case DatabaseType::WorkShard:
@@ -164,20 +198,7 @@ QStringList SchemaVersionManager::getCreateTableStatements(DatabaseType type) co
         )
     )";
 
-        
-        statements << R"(
-        CREATE TABLE IF NOT EXISTS shard_registry (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            file_path TEXT NOT NULL UNIQUE,
-            file_name TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            file_size INTEGER DEFAULT 0,
-            is_active INTEGER DEFAULT 0,
-            is_missing INTEGER DEFAULT 0,
-            is_write_terminated INTEGER DEFAULT 0,
-            last_checked_at TEXT
-        )
-    )";
+        statements << shardRegistryDdl();
         break;
     }
 
@@ -192,6 +213,7 @@ QStringList SchemaVersionManager::getCreateIndexStatements(DatabaseType type) co
     case DatabaseType::Base:
         
         statements << "CREATE INDEX IF NOT EXISTS idx_log_entries_created_at ON log_entries(created_at)";
+        statements << "CREATE INDEX IF NOT EXISTS idx_shard_registry_created_at ON shard_registry(created_at)";
         break;
 
     case DatabaseType::WorkShard:
@@ -338,7 +360,8 @@ int SchemaVersionManager::getLatestVersion(DatabaseType type) const
 
 bool SchemaVersionManager::ensureVersionTable(QSqlDatabase& db, DatabaseType type)
 {
-    
+    Q_UNUSED(type);
+
     QSqlQuery query(db);
     if (!query.exec(
             "CREATE TABLE IF NOT EXISTS schema_version ("
@@ -352,69 +375,719 @@ bool SchemaVersionManager::ensureVersionTable(QSqlDatabase& db, DatabaseType typ
         return false;
     }
 
-    
-    if (!query.exec("SELECT COUNT(*) FROM schema_version")) {
-        qWarning() << "SchemaVersionManager: Failed to query schema_version count in"
-                   << db.connectionName() << ":" << query.lastError().text();
+    return true;
+}
+
+bool SchemaVersionManager::initializeFreshDatabase(QSqlDatabase& db, DatabaseType type)
+{
+    if (!ensureVersionTable(db, type)) return false;
+
+    QSqlQuery query(db);
+    if (!db.transaction()) {
+        qWarning() << "SchemaVersionManager: Failed to begin transaction for v1 initialization in"
+                   << db.connectionName() << ":" << db.lastError().text();
         return false;
     }
 
-    query.next();
-    int count = query.value(0).toInt();
-    
-    if (!query.isValid()) {
-        qWarning() << "SchemaVersionManager: query.next() failed in"
-                   << db.connectionName() << ":" << query.lastError().text();
+    const QStringList createTableStmts = getCreateTableStatements(type);
+    for (const QString& stmt : createTableStmts) {
+        if (!query.exec(stmt)) {
+            qWarning() << "SchemaVersionManager: Failed to execute v1.0 create table statement in"
+                       << db.connectionName() << ":" << query.lastError().text()
+                       << "SQL:" << stmt.simplified();
+            db.rollback();
+            return false;
+        }
+    }
+
+    const QStringList createIndexStmts = getCreateIndexStatements(type);
+    for (const QString& stmt : createIndexStmts) {
+        if (!query.exec(stmt)) {
+            qWarning() << "SchemaVersionManager: Failed to execute v1.0 create index statement in"
+                       << db.connectionName() << ":" << query.lastError().text()
+                       << "SQL:" << stmt.simplified();
+            db.rollback();
+            return false;
+        }
+    }
+
+    if (!insertVersionRecord(db, 1, QStringLiteral("v1 baseline"))) {
+        db.rollback();
         return false;
     }
 
-    if (count == 0) {
-        if (!db.transaction()) {
-            qWarning() << "SchemaVersionManager: Failed to begin transaction for v1 initialization in"
-                       << db.connectionName() << ":" << db.lastError().text();
-            return false;
+    if (!db.commit()) {
+        qWarning() << "SchemaVersionManager: Failed to commit v1 initialization in"
+                   << db.connectionName() << ":" << db.lastError().text();
+        db.rollback();
+        return false;
+    }
+
+    qDebug() << "SchemaVersionManager: Initialized v1 baseline for"
+             << db.connectionName();
+    return true;
+}
+
+
+
+namespace {
+
+
+constexpr int kCopyBatchRows = 20000;
+
+constexpr char kNewTableSuffix[] = "__dc_new";
+
+constexpr char kBaselineDescription[] = "v1 baseline";
+
+
+const QRegularExpression kCreateTableRe(
+    QStringLiteral("\\bCREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+(\\w+)"),
+    QRegularExpression::CaseInsensitiveOption);
+
+const QRegularExpression kCreateIndexRe(
+    QStringLiteral("^\\s*CREATE\\s+(UNIQUE\\s+)?INDEX\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(\\w+)\\s+ON\\s+(\\w+)\\s*\\((.*)\\)\\s*$"),
+    QRegularExpression::CaseInsensitiveOption | QRegularExpression::DotMatchesEverythingOption);
+
+QString quotedIdentifier(const QString& identifier)
+{
+    return QLatin1Char('"') + identifier + QLatin1Char('"');
+}
+
+QStringList sortedStrings(QStringList list)
+{
+    list.sort();
+    return list;
+}
+
+
+QStringList parseIndexColumns(const QString& columnList)
+{
+    QStringList columns;
+    const QStringList parts = columnList.split(QLatin1Char(','));
+    for (const QString& part : parts) {
+        const QString token = part.trimmed().section(QLatin1Char(' '), 0, 0);
+        if (!token.isEmpty()) columns.append(token);
+    }
+    return columns;
+}
+
+
+bool execStatement(QSqlDatabase& db, const QString& sql, QString* error = nullptr)
+{
+    QSqlQuery query(db);
+    if (!query.exec(sql)) {
+        if (error) *error = query.lastError().text();
+        qWarning() << "SchemaVersionManager: Statement failed:" << query.lastError().text()
+                   << "SQL:" << sql.simplified();
+        return false;
+    }
+    return true;
+}
+
+} 
+
+
+
+SchemaVersionManager::TableSchema SchemaVersionManager::readTableSchema(
+    QSqlDatabase& db, const QString& table, const QString& schema)
+{
+    TableSchema result;
+    result.name = table;
+
+    
+    const QString qualified = quotedIdentifier(table);
+    
+    const QString schemaPrefix = schema.isEmpty() ? QString() : schema + QLatin1Char('.');
+
+    QSqlQuery query(db);
+    auto runPragma = [&](const QString& name, const QString& target) {
+        query.finish();
+        return query.exec(QStringLiteral("PRAGMA %1%2(%3)").arg(schemaPrefix, name, target));
+    };
+
+    if (!runPragma(QStringLiteral("table_info"), qualified)) return result;
+    while (query.next()) {
+        ColumnDef column;
+        column.name = query.value(1).toString();
+        column.type = query.value(2).toString();
+        column.notNull = query.value(3).toInt() != 0;
+        column.defaultVal = query.value(4);
+        column.pk = query.value(5).toInt();
+        result.columns.append(column);
+    }
+
+    
+    
+    QList<IndexDef> explicitIndexes;
+    QStringList constraintIndexes;
+    if (!runPragma(QStringLiteral("index_list"), qualified)) return result;
+    while (query.next()) {
+        IndexDef index;
+        index.name = query.value(1).toString();
+        index.unique = query.value(2).toInt() != 0;
+        if (query.value(3).toString() == QLatin1String("c")) {
+            explicitIndexes.append(index);
+        } else {
+            constraintIndexes.append(index.name);
+        }
+    }
+
+    
+    auto readIndexColumns = [&](const QString& indexName, QStringList& columns) {
+        if (!runPragma(QStringLiteral("index_info"), quotedIdentifier(indexName))) return false;
+        columns.clear();
+        while (query.next()) {
+            if (!query.value(2).isNull()) columns.append(query.value(2).toString());
+        }
+        return true;
+    };
+
+    for (IndexDef& index : explicitIndexes) {
+        QStringList columns;
+        if (!readIndexColumns(index.name, columns)) return result;
+        index.columns = columns;
+        result.indexes.append(index);
+    }
+
+    
+    
+    QStringList constraintSignatures;
+    for (const QString& indexName : constraintIndexes) {
+        QStringList columns;
+        if (!readIndexColumns(indexName, columns)) return result;
+        constraintSignatures.append(sortedStrings(columns).join(QLatin1Char(',')));
+    }
+    result.constraintSignatures = sortedStrings(constraintSignatures);
+
+    
+    if (!runPragma(QStringLiteral("foreign_key_list"), qualified)) return result;
+    QStringList foreignKeySignatures;
+    while (query.next()) {
+        foreignKeySignatures.append(QStringLiteral("%1|%2|%3|%4|%5")
+            .arg(query.value(2).toString(), query.value(3).toString(), query.value(4).toString(),
+                 query.value(5).toString(), query.value(6).toString()));
+    }
+    result.foreignKeySignatures = sortedStrings(foreignKeySignatures);
+
+    query.finish();
+    return result;
+}
+
+bool SchemaVersionManager::readTargetSchema(QSqlDatabase& db, DatabaseType type, QList<TableSchema>& target) const
+{
+    target.clear();
+
+    
+    
+    QStringList tempTables;
+    auto dropTempTables = [&]() {
+        QSqlQuery query(db);
+        for (const QString& table : tempTables) {
+            query.exec(QStringLiteral("DROP TABLE IF EXISTS temp.") + quotedIdentifier(table));
+        }
+    };
+
+    bool ok = true;
+    for (const QString& stmt : getCreateTableStatements(type)) {
+        const QRegularExpressionMatch match = kCreateTableRe.match(stmt);
+        if (!match.hasMatch()) {
+            ok = false;
+            break;
         }
 
-        const QStringList createTableStmts = getCreateTableStatements(type);
-        for (const QString& stmt : createTableStmts) {
-            if (!query.exec(stmt)) {
-                qWarning() << "SchemaVersionManager: Failed to execute v1.0 create table statement in"
-                           << db.connectionName() << ":" << query.lastError().text()
-                           << "SQL:" << stmt.simplified();
-                db.rollback();
+        const QString table = match.captured(1);
+        const QString dropExisting = QStringLiteral("DROP TABLE IF EXISTS temp.") + quotedIdentifier(table);
+        
+        const QString createTemp = stmt.left(match.capturedStart(1)) + QStringLiteral("temp.")
+            + quotedIdentifier(table) + stmt.mid(match.capturedEnd(1));
+
+        if (!execStatement(db, dropExisting) || !execStatement(db, createTemp)) {
+            ok = false;
+            break;
+        }
+        tempTables.append(table);
+
+        TableSchema schema = readTableSchema(db, table, QStringLiteral("temp"));
+        if (schema.columns.isEmpty()) {
+            ok = false;
+            break;
+        }
+        schema.name = table;
+        schema.createSql = stmt;
+        target.append(schema);
+    }
+
+    
+    if (ok) {
+        for (const QString& stmt : getCreateIndexStatements(type)) {
+            const QRegularExpressionMatch match = kCreateIndexRe.match(stmt);
+            bool attached = false;
+            if (match.hasMatch()) {
+                IndexDef index;
+                index.name = match.captured(2);
+                index.columns = parseIndexColumns(match.captured(4));
+                index.unique = !match.captured(1).isEmpty();
+                index.createSql = stmt;
+                for (TableSchema& schema : target) {
+                    if (schema.name == match.captured(3)) {
+                        schema.indexes.append(index);
+                        attached = true;
+                        break;
+                    }
+                }
+            }
+            if (!attached) {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    dropTempTables();
+    return ok;
+}
+
+bool SchemaVersionManager::isSchemaUpToDate(QSqlDatabase& db, const QList<TableSchema>& target,
+                                            SchemaDiff& diff) const
+{
+    diff.tables.clear();
+
+    
+    
+    auto canAddColumn = [](const ColumnDef& column) {
+        if (column.pk) return false;
+        if (!column.defaultVal.isNull()) {
+            const QString def = column.defaultVal.toString().trimmed();
+            if (def.startsWith(QLatin1Char('('))
+                || def.startsWith(QStringLiteral("current_"), Qt::CaseInsensitive)) {
                 return false;
             }
         }
+        return !column.notNull || !column.defaultVal.isNull();
+    };
 
-        const QStringList createIndexStmts = getCreateIndexStatements(type);
-        for (const QString& stmt : createIndexStmts) {
-            if (!query.exec(stmt)) {
-                qWarning() << "SchemaVersionManager: Failed to execute v1.0 create index statement in"
-                           << db.connectionName() << ":" << query.lastError().text()
-                           << "SQL:" << stmt.simplified();
-                db.rollback();
-                return false;
+    for (const TableSchema& targetTable : target) {
+        const TableSchema actual = readTableSchema(db, targetTable.name, QString());
+        TableDiff tableDiff;
+        tableDiff.name = targetTable.name;
+
+        if (actual.columns.isEmpty()) {
+            tableDiff.createTable = true;
+        } else {
+            
+            if (actual.columns.size() > targetTable.columns.size()
+                || actual.constraintSignatures != targetTable.constraintSignatures
+                || actual.foreignKeySignatures != targetTable.foreignKeySignatures) {
+                tableDiff.rebuild = true;
+            }
+
+            const int common = qMin(actual.columns.size(), targetTable.columns.size());
+            for (int i = 0; i < common && !tableDiff.rebuild; ++i) {
+                const ColumnDef& a = actual.columns[i];
+                const ColumnDef& b = targetTable.columns[i];
+                const bool sameDefault = (a.defaultVal.isNull() == b.defaultVal.isNull())
+                    && (a.defaultVal.toString() == b.defaultVal.toString());
+                if (a.name != b.name
+                    || a.type.compare(b.type, Qt::CaseInsensitive) != 0
+                    || a.notNull != b.notNull
+                    || a.pk != b.pk
+                    || !sameDefault) {
+                    tableDiff.rebuild = true;
+                }
+            }
+
+            for (int i = actual.columns.size(); i < targetTable.columns.size() && !tableDiff.rebuild; ++i) {
+                if (canAddColumn(targetTable.columns[i])) {
+                    tableDiff.addColumns.append(targetTable.columns[i].name);
+                } else {
+                    tableDiff.rebuild = true;
+                }
+            }
+
+            
+            
+            if (!tableDiff.rebuild) {
+                for (const IndexDef& index : targetTable.indexes) {
+                    const auto found = std::find_if(actual.indexes.cbegin(), actual.indexes.cend(),
+                        [&index](const IndexDef& a) { return a.name == index.name; });
+                    if (found == actual.indexes.cend()) {
+                        tableDiff.createIndexes.append(index.name);
+                    } else if (found->columns != index.columns || found->unique != index.unique) {
+                        tableDiff.recreateIndexes.append(index.name);
+                    }
+                }
             }
         }
 
-        if (!query.exec(
-                "INSERT INTO schema_version (version, applied_at, description) "
-                "VALUES (1, datetime('now', 'localtime'), 'v1 baseline')")) {
-            qWarning() << "SchemaVersionManager: Failed to insert v1 baseline record in"
-                       << db.connectionName() << ":" << query.lastError().text();
-            db.rollback();
+        if (tableDiff.createTable || tableDiff.rebuild || !tableDiff.addColumns.isEmpty()
+            || !tableDiff.createIndexes.isEmpty() || !tableDiff.recreateIndexes.isEmpty()) {
+            diff.tables.append(tableDiff);
+        }
+    }
+
+    return diff.tables.isEmpty();
+}
+
+
+
+bool SchemaVersionManager::checkDiskSpace(QSqlDatabase& db, QString& error) const
+{
+    const QString filePath = db.databaseName();
+    if (filePath.isEmpty()) return true;
+
+    const QFileInfo info(filePath);
+    qint64 required = info.size();
+    for (const QString& suffix : { QStringLiteral("-wal"), QStringLiteral("-shm") }) {
+        const QFileInfo sidecar(filePath + suffix);
+        if (sidecar.exists()) required += sidecar.size();
+    }
+    required = static_cast<qint64>(static_cast<double>(required) * m_diskSpaceFactor.load());
+
+    const QStorageInfo storage(info.absolutePath());
+    
+    if (!storage.isValid() || storage.bytesAvailable() < 0) return true;
+
+    if (storage.bytesAvailable() < required) {
+        error = tr("Insufficient disk space: %1 MB required, %2 MB available.")
+                    .arg(required / (1024 * 1024)).arg(storage.bytesAvailable() / (1024 * 1024));
+        return false;
+    }
+    return true;
+}
+
+bool SchemaVersionManager::backupDatabaseFiles(QSqlDatabase& db, QString& error)
+{
+    const QString filePath = db.databaseName();
+    if (filePath.isEmpty()) return true;
+
+    for (const QString& suffix : { QString(), QStringLiteral("-wal"), QStringLiteral("-shm") }) {
+        const QString source = filePath + suffix;
+        const QString backup = source + QStringLiteral(".bak");
+        if (!QFileInfo::exists(source)) continue;
+        if (QFileInfo::exists(backup) && !QFile::remove(backup)) {
+            error = tr("Failed to back up database file: %1").arg(QFileInfo(backup).fileName());
             return false;
         }
-
-        if (!db.commit()) {
-            qWarning() << "SchemaVersionManager: Failed to commit v1 initialization in"
-                       << db.connectionName() << ":" << db.lastError().text();
-            db.rollback();
+        if (!QFile::copy(source, backup)) {
+            error = tr("Failed to back up database file: %1").arg(QFileInfo(backup).fileName());
             return false;
         }
+    }
+    return true;
+}
 
-        qDebug() << "SchemaVersionManager: Initialized v1 baseline for"
-                 << db.connectionName();
+qint64 SchemaVersionManager::countForeignKeyViolations(QSqlDatabase& db)
+{
+    QSqlQuery query(db);
+    if (!query.exec(QStringLiteral("PRAGMA foreign_key_check"))) return -1;
+    qint64 count = 0;
+    while (query.next()) ++count;
+    return count;
+}
+
+void SchemaVersionManager::reportProgress(const QString& message)
+{
+    emit upgradeProgress(message);
+    
+    
+    if (QThread::currentThread() == thread()) {
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
+}
+
+void SchemaVersionManager::setUpgradeProgressCallback(UpgradeProgressCallback callback)
+{
+    disconnect(this, &SchemaVersionManager::upgradeProgress, this, nullptr);
+    if (callback) {
+        
+        connect(this, &SchemaVersionManager::upgradeProgress, this,
+                [callback](const QString& message) { callback(message); });
+    }
+}
+
+void SchemaVersionManager::setDiskSpaceFactor(double factor)
+{
+    m_diskSpaceFactor.store(factor);
+}
+
+bool SchemaVersionManager::rebuildTable(QSqlDatabase& db, const TableSchema& target,
+                                         const QMap<QString, QString>& columnRenames, QString& error)
+{
+    const QString oldName = quotedIdentifier(target.name);
+    const QString newName = quotedIdentifier(target.name + QLatin1String(kNewTableSuffix));
+
+    
+    const QRegularExpressionMatch match = kCreateTableRe.match(target.createSql);
+    if (!match.hasMatch()) {
+        error = tr("Invalid CREATE TABLE statement for table %1.").arg(target.name);
+        return false;
+    }
+    const QString createNew = target.createSql.left(match.capturedStart(1)) + newName
+        + target.createSql.mid(match.capturedEnd(1));
+
+    
+    const TableSchema oldTable = readTableSchema(db, target.name, QString());
+
+    
+    
+    QStringList targetColumns;
+    QStringList sourceColumns;
+    for (const ColumnDef& column : target.columns) {
+        QString source;
+        for (const ColumnDef& oldColumn : oldTable.columns) {
+            if (oldColumn.name == column.name
+                || columnRenames.value(target.name + QLatin1Char('.') + oldColumn.name) == column.name) {
+                source = oldColumn.name;
+                break;
+            }
+        }
+        if (source.isEmpty()) {
+            
+            
+            if (column.notNull && column.defaultVal.isNull()) {
+                error = tr("Column %1.%2 does not allow NULL and has no default value, "
+                           "so existing rows cannot be migrated.")
+                            .arg(target.name, column.name);
+                return false;
+            }
+            continue;
+        }
+        targetColumns.append(quotedIdentifier(column.name));
+        sourceColumns.append(quotedIdentifier(source));
+    }
+
+    const QString dropNew = QStringLiteral("DROP TABLE IF EXISTS ") + newName;
+    if (!execStatement(db, dropNew, &error) || !execStatement(db, createNew, &error)) return false;
+
+    if (!targetColumns.isEmpty()) {
+        qint64 totalRows = 0;
+        {
+            QSqlQuery query(db);
+            if (!query.exec(QStringLiteral("SELECT COUNT(*) FROM ") + oldName)) {
+                error = query.lastError().text();
+                return false;
+            }
+            if (query.next()) totalRows = query.value(0).toLongLong();
+        }
+
+        
+        const QString insertSql = QStringLiteral("INSERT INTO %1 (%2) SELECT %3 FROM %4 WHERE rowid > ? AND rowid <= ?")
+            .arg(newName, targetColumns.join(QStringLiteral(", ")),
+                 sourceColumns.join(QStringLiteral(", ")), oldName);
+        const QString boundSql = QStringLiteral("SELECT max(rowid) FROM (SELECT rowid FROM %1 WHERE rowid > ? ORDER BY rowid LIMIT %2)")
+            .arg(oldName).arg(kCopyBatchRows);
+
+        qint64 lastRowId = std::numeric_limits<qint64>::min();
+        qint64 copiedRows = 0;
+        while (true) {
+            qint64 upperRowId = 0;
+            {
+                QSqlQuery query(db);
+                query.prepare(boundSql);
+                query.addBindValue(lastRowId);
+                if (!query.exec()) {
+                    error = query.lastError().text();
+                    return false;
+                }
+                if (!query.next() || query.value(0).isNull()) break;
+                upperRowId = query.value(0).toLongLong();
+            }
+
+            qint64 inserted = 0;
+            {
+                QSqlQuery query(db);
+                query.prepare(insertSql);
+                query.addBindValue(lastRowId);
+                query.addBindValue(upperRowId);
+                if (!query.exec()) {
+                    error = query.lastError().text();
+                    return false;
+                }
+                inserted = query.numRowsAffected();
+            }
+
+            copiedRows += inserted;
+            lastRowId = upperRowId;
+            
+            reportProgress(tr("Upgrading %1: %2 / %3").arg(target.name).arg(copiedRows).arg(totalRows));
+            if (inserted < kCopyBatchRows) break;
+        }
+    }
+
+    
+    if (!execStatement(db, QStringLiteral("DROP TABLE ") + oldName, &error)) return false;
+    if (!execStatement(db, QStringLiteral("ALTER TABLE ") + newName + QStringLiteral(" RENAME TO ") + oldName, &error)) return false;
+    for (const IndexDef& index : target.indexes) {
+        if (!execStatement(db, index.createSql, &error)) return false;
+    }
+    return true;
+}
+
+bool SchemaVersionManager::upgradeSchema(QSqlDatabase& db, const QList<TableSchema>& target,
+                                         const SchemaDiff& diff, const QList<MigrationScript>& pendingScripts,
+                                         int currentVersion, int latestVersion, QString& error)
+{
+    const QString fileName = QFileInfo(db.databaseName()).fileName();
+
+    if (!checkDiskSpace(db, error)) return false;
+    if (!backupDatabaseFiles(db, error)) return false;
+
+    reportProgress(tr("Database upgrade in progress: %1").arg(fileName));
+
+    QMap<QString, QString> columnRenames;
+    for (const MigrationScript& script : pendingScripts) {
+        for (auto it = script.columnRenames.constBegin(); it != script.columnRenames.constEnd(); ++it) {
+            columnRenames.insert(it.key(), it.value());
+        }
+    }
+
+    
+    
+    int savedForeignKeys = 0;
+    {
+        QSqlQuery pragma(db);
+        if (pragma.exec(QStringLiteral("PRAGMA foreign_keys")) && pragma.next()) {
+            savedForeignKeys = pragma.value(0).toInt();
+        }
+        pragma.exec(QStringLiteral("PRAGMA foreign_keys = OFF"));
+    }
+
+    QString failure;
+    bool anyRebuild = false;
+
+    if (!db.transaction()) {
+        failure = db.lastError().text();
+    } else {
+        
+        const qint64 violationsBefore = countForeignKeyViolations(db);
+        if (violationsBefore < 0) {
+            failure = tr("Failed to check foreign key constraints.");
+        }
+
+        for (const TableDiff& tableDiff : diff.tables) {
+            if (!failure.isEmpty()) break;
+
+            const auto found = std::find_if(target.cbegin(), target.cend(),
+                [&tableDiff](const TableSchema& t) { return t.name == tableDiff.name; });
+            if (found == target.cend()) {
+                failure = tr("No schema definition for table %1.").arg(tableDiff.name);
+                break;
+            }
+            const TableSchema& table = *found;
+
+            if (tableDiff.createTable) {
+                if (!execStatement(db, table.createSql, &failure)) break;
+            } else if (tableDiff.rebuild) {
+                if (!rebuildTable(db, table, columnRenames, failure)) break;
+                anyRebuild = true;
+            } else {
+                for (const QString& columnName : tableDiff.addColumns) {
+                    const auto column = std::find_if(table.columns.cbegin(), table.columns.cend(),
+                        [&columnName](const ColumnDef& c) { return c.name == columnName; });
+                    QString definition = quotedIdentifier(column->name) + QLatin1Char(' ') + column->type;
+                    if (column->notNull) definition += QStringLiteral(" NOT NULL");
+                    if (!column->defaultVal.isNull()) {
+                        definition += QStringLiteral(" DEFAULT ") + column->defaultVal.toString();
+                    }
+                    if (!execStatement(db, QStringLiteral("ALTER TABLE ") + quotedIdentifier(table.name)
+                            + QStringLiteral(" ADD COLUMN ") + definition, &failure)) break;
+                }
+                if (!failure.isEmpty()) break;
+            }
+
+            
+            for (const IndexDef& index : table.indexes) {
+                const bool recreate = tableDiff.recreateIndexes.contains(index.name);
+                const bool create = tableDiff.createTable || tableDiff.rebuild
+                    || tableDiff.createIndexes.contains(index.name) || recreate;
+                if (recreate
+                    && !execStatement(db, QStringLiteral("DROP INDEX IF EXISTS ") + quotedIdentifier(index.name), &failure)) {
+                    break;
+                }
+                if (create && !execStatement(db, index.createSql, &failure)) break;
+            }
+            if (!failure.isEmpty()) break;
+        }
+
+        
+        if (failure.isEmpty()) {
+            for (const MigrationScript& script : pendingScripts) {
+                for (const QString& sql : script.sqlStatements) {
+                    QSqlQuery query(db);
+                    if (!query.exec(sql)) {
+                        failure = tr("Migration to version %1 failed: %2")
+                                      .arg(script.targetVersion).arg(query.lastError().text());
+                        break;
+                    }
+                }
+                if (!failure.isEmpty()) break;
+            }
+        }
+
+        
+        if (failure.isEmpty()) {
+            SchemaDiff remaining;
+            if (!isSchemaUpToDate(db, target, remaining) && !remaining.tables.isEmpty()) {
+                QStringList names;
+                for (const TableDiff& tableDiff : remaining.tables) names << tableDiff.name;
+                failure = tr("The schema still differs from the application after upgrade: %1")
+                             .arg(names.join(QStringLiteral(", ")));
+            }
+        }
+
+        if (failure.isEmpty()) {
+            const qint64 violationsAfter = countForeignKeyViolations(db);
+            if (violationsAfter < 0) {
+                failure = tr("Failed to check foreign key constraints.");
+            } else if (violationsAfter > violationsBefore) {
+                failure = tr("The upgrade would create %1 record(s) that violate foreign key constraints.")
+                              .arg(violationsAfter - violationsBefore);
+            }
+        }
+
+        
+        if (failure.isEmpty()) {
+            for (int version = qMax(currentVersion + 1, 1); version <= latestVersion; ++version) {
+                QString description;
+                for (const MigrationScript& script : pendingScripts) {
+                    if (script.targetVersion == version) {
+                        description = script.description;
+                        break;
+                    }
+                }
+                if (description.isEmpty() && version == 1) {
+                    description = QString::fromLatin1(kBaselineDescription);
+                }
+                if (description.isEmpty()) description = tr("Schema upgraded to match the application");
+                if (!insertVersionRecord(db, version, description)) {
+                    failure = tr("Failed to record schema version %1.").arg(version);
+                    break;
+                }
+            }
+        }
+
+        if (failure.isEmpty() && !db.commit()) {
+            failure = tr("Failed to commit the upgrade: %1").arg(db.lastError().text());
+        }
+        if (!failure.isEmpty()) db.rollback();
+    }
+
+    
+    {
+        QSqlQuery pragma(db);
+        pragma.exec(QStringLiteral("PRAGMA foreign_keys = %1")
+                         .arg(savedForeignKeys ? QStringLiteral("ON") : QStringLiteral("OFF")));
+    }
+
+    if (!failure.isEmpty()) {
+        error = failure;
+        return false;
+    }
+
+    
+    if (anyRebuild) {
+        QSqlQuery query(db);
+        query.exec(QStringLiteral("PRAGMA incremental_vacuum"));
     }
 
     return true;
@@ -424,7 +1097,6 @@ bool SchemaVersionManager::checkAndUpgrade(QSqlDatabase& db, DatabaseType type)
 {
     int currentVersion = getCurrentVersion(db);
 
-    
     
     
     int latestVersion = getLatestVersion(type);
@@ -440,42 +1112,55 @@ bool SchemaVersionManager::checkAndUpgrade(QSqlDatabase& db, DatabaseType type)
         return false;
     }
 
-    QList<MigrationScript> sortedMigrations;
+    
+    QList<MigrationScript> pendingScripts;
     {
         QMutexLocker locker(&m_migrationMutex);
-        const QList<MigrationScript>& migrations =
-            (type == DatabaseType::Base) ? m_baseMigrations : m_shardMigrations;
-        sortedMigrations = migrations;
+        pendingScripts = (type == DatabaseType::Base) ? m_baseMigrations : m_shardMigrations;
     }
-
-    std::sort(sortedMigrations.begin(), sortedMigrations.end(),
+    std::sort(pendingScripts.begin(), pendingScripts.end(),
               [](const MigrationScript& a, const MigrationScript& b) {
                   return a.targetVersion < b.targetVersion;
               });
+    pendingScripts.erase(std::remove_if(pendingScripts.begin(), pendingScripts.end(),
+        [currentVersion](const MigrationScript& script) { return script.targetVersion <= currentVersion; }),
+        pendingScripts.end());
 
-    int fromVersion = currentVersion;
-    bool anyApplied = false;
+    QList<TableSchema> target;
+    SchemaDiff diff;
+    QString error;
+    bool ok = false;
 
-    for (const auto& script : sortedMigrations) {
-        if (script.targetVersion > currentVersion) {
-            qDebug() << "SchemaVersionManager: Upgrading" << db.connectionName()
-                     << "from version" << currentVersion << "to version" << script.targetVersion;
-
-            if (!executeMigration(db, script, type)) {
-                
-                return false;
+    if (!readTargetSchema(db, type, target)) {
+        error = tr("Failed to read the schema definitions of the application.");
+    } else {
+        const bool upToDate = isSchemaUpToDate(db, target, diff);
+        
+        const bool fresh = currentVersion == 0
+            && std::all_of(diff.tables.cbegin(), diff.tables.cend(),
+                           [](const TableDiff& tableDiff) { return tableDiff.createTable; });
+        if (fresh) {
+            ok = initializeFreshDatabase(db, type);
+            if (!ok) error = tr("Failed to initialize the database.");
+        } else if (upToDate && currentVersion == latestVersion) {
+            
+            return true;
+        
+        } else if (!ensureVersionTable(db, type)) {
+            error = tr("Failed to initialize the database.");
+        } else if (upgradeSchema(db, target, diff, pendingScripts, currentVersion, latestVersion, error)) {
+            ok = true;
+            if (currentVersion != latestVersion) {
+                emit upgradeCompleted(type, currentVersion, latestVersion);
             }
-
-            currentVersion = script.targetVersion;
-            anyApplied = true;
-
-            qDebug() << "SchemaVersionManager: Successfully applied migration to version"
-                     << script.targetVersion << "for" << db.connectionName();
         }
     }
 
-    if (anyApplied) {
-        emit upgradeCompleted(type, fromVersion, currentVersion);
+    if (!ok) {
+        qWarning() << "SchemaVersionManager: Upgrade failed for" << db.connectionName() << ":" << error;
+        
+        emit upgradeError(type, latestVersion, error);
+        return false;
     }
 
     return true;

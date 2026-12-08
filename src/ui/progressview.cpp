@@ -345,6 +345,7 @@ void ProgressView::setSubTasks(const QList<SubTaskProgress>& subTasks, bool para
 	m_pageFetcher = nullptr;
 	m_lazyTabInfos.clear();
 	m_tabChecksumTypes.clear();
+	++m_lazyGeneration;
 	m_pendingFetchPages.clear();
 
 	resetSpeedCalculation();
@@ -480,6 +481,9 @@ void ProgressView::setSubTasksLazy(const QList<LazyTabInfo>& tabInfos, const Pag
 	m_tabChecksumTypes.clear();
 	m_loadedTabs.clear();
 	m_subTasks.clear();
+	
+	++m_lazyGeneration;
+	m_pendingFetchPages.clear();
 
 	resetSpeedCalculation();
 
@@ -548,6 +552,9 @@ void ProgressView::setSubTasksLazyDeferred(const QList<LazyTabInfo>& tabInfos, c
 	m_loadedTabs.clear();
 	m_subTasks.clear();
 	m_tabChecksumTypes.clear();
+	
+	++m_lazyGeneration;
+	m_pendingFetchPages.clear();
 
 	resetSpeedCalculation();
 
@@ -934,12 +941,16 @@ void ProgressView::populateLazyPage(int tabIndex)
 
 	
 	QPointer<ProgressView> self(this);
-	QFuture<void> future = QtConcurrent::run([self, tabIndex, startRow, limit, currentPage, totalItems, fetcher]() {
+	const int generation = m_lazyGeneration;
+	QFuture<void> future = QtConcurrent::run([self, tabIndex, startRow, limit, currentPage, totalItems, fetcher, generation]() {
 		QList<FileProgress> pageFiles = fetcher(tabIndex, startRow, limit);
 
 		
-		QMetaObject::invokeMethod(self.data(), [self, tabIndex, startRow, currentPage, totalItems, pageFiles]() {
+		QMetaObject::invokeMethod(self.data(), [self, tabIndex, startRow, currentPage, totalItems, pageFiles, generation]() {
 			if (!self) return;
+			
+			
+			if (self->m_lazyGeneration != generation) return;
 			
 			if (self->m_pendingFetchPages.value(tabIndex, -1) == currentPage) {
 				self->m_pendingFetchPages.remove(tabIndex);
@@ -1313,6 +1324,7 @@ void ProgressView::clear()
 	m_lazyTabInfos.clear();
 	m_tabChecksumTypes.clear();
 	m_loadedTabs.clear();
+	++m_lazyGeneration;
 	m_pendingFetchPages.clear();
 	m_subTasks.clear();
 
@@ -1647,7 +1659,7 @@ void ProgressView::computeSummaryForSubTask(int index)
 			speedStr = formatSpeed(0);
 		}
 	} else if (processedSize > 0) {
-		speed = calculateSlidingWindowSpeed(processedSize);
+		speed = calculateSegmentAverageSpeed(processedSize, st.timeInfo);
 		speedStr = formatSpeed(speed);
 	} else {
 		resetSpeedCalculation();
@@ -1734,7 +1746,7 @@ void ProgressView::computeSummaryForAllSubTasks()
 		}
 	}
 	else if (processedSize > 0) {
-		speed = calculateSlidingWindowSpeed(processedSize);
+		speed = calculateTotalSegmentAverageSpeed();
 		speedStr = formatSpeed(speed);
 	}
 	else {
@@ -1806,80 +1818,38 @@ QString ProgressView::formatSpeedMBps(double mbps)
 
 void ProgressView::resetSpeedCalculation()
 {
-	m_speedSamples.clear();
 	m_bytesHistory.clear();
 	m_timeHistory.clear();
-	m_lastProcessedBytes = 0;
-	m_lastSpeedUpdateTime = 0;
-	m_currentSpeed = 0.0;
 	m_taskStartTime = QDateTime();
 	m_taskEndTime = QDateTime();
 }
 
-double ProgressView::calculateSlidingWindowSpeed(qint64 currentProcessedBytes)
+double ProgressView::calculateSegmentAverageSpeed(qint64 processedBytes, const TaskTimeInfo& timeInfo)
 {
-	qint64 currentTime = QDateTime::currentMSecsSinceEpoch();
-
 	
-	if (m_lastSpeedUpdateTime == 0) {
-		m_lastSpeedUpdateTime = currentTime;
-		m_lastProcessedBytes = currentProcessedBytes;
-		if (m_taskStartTime.isValid() && currentProcessedBytes > 0) {
-			qint64 elapsedMs = m_taskStartTime.msecsTo(QDateTime::currentDateTime());
-			if (elapsedMs > 0) {
-				double initialSpeed = static_cast<double>(currentProcessedBytes) * 1000.0 / static_cast<double>(elapsedMs);
-				m_currentSpeed = initialSpeed;
-				return m_currentSpeed;
-			}
-		}
+	if (processedBytes <= 0 || !timeInfo.hasStarted()) {
 		return 0.0;
 	}
-
-	
-	qint64 timeDiff = currentTime - m_lastSpeedUpdateTime;
-
-	
-	if (timeDiff < 200) {
-		return m_currentSpeed;
+	const QDateTime endTime = timeInfo.hasEnded() ? timeInfo.endTime : QDateTime::currentDateTime();
+	const qint64 elapsedMs = timeInfo.startTime.msecsTo(endTime);
+	if (elapsedMs <= 0) {
+		return 0.0;
 	}
+	return static_cast<double>(processedBytes) * 1000.0 / static_cast<double>(elapsedMs);
+}
 
-	
-	qint64 bytesDiff = currentProcessedBytes - m_lastProcessedBytes;
-
-	
-	double instantSpeed = 0.0;
-	if (timeDiff > 0 && bytesDiff >= 0) {
-		instantSpeed = static_cast<double>(bytesDiff) * 1000.0 / static_cast<double>(timeDiff);
-	}
-
-	
-	m_speedSamples.append(static_cast<qint64>(instantSpeed));
-
-	
-	while (m_speedSamples.size() > SPEED_WINDOW_SIZE) {
-		m_speedSamples.removeFirst();
-	}
-
-	
-	if (m_speedSamples.size() < SPEED_WINDOW_SIZE && m_taskStartTime.isValid() && currentProcessedBytes > 0) {
-		qint64 elapsedMs = m_taskStartTime.msecsTo(QDateTime::currentDateTime());
-		if (elapsedMs > 0) {
-			m_currentSpeed = static_cast<double>(currentProcessedBytes) * 1000.0 / static_cast<double>(elapsedMs);
+double ProgressView::calculateTotalSegmentAverageSpeed() const
+{
+	double totalSpeed = 0.0;
+	for (const SubTaskProgress& st : m_subTasks) {
+		if (st.type != SubTaskType::Copy) continue;
+		qint64 processedBytes = 0;
+		for (const FileProgress& fp : st.copyFiles) {
+			processedBytes += fp.bytesCopied;
 		}
+		totalSpeed += calculateSegmentAverageSpeed(processedBytes, st.timeInfo);
 	}
-	else if (!m_speedSamples.isEmpty()) {
-		qint64 sum = 0;
-		for (qint64 sample : m_speedSamples) {
-			sum += sample;
-		}
-		m_currentSpeed = static_cast<double>(sum) / m_speedSamples.size();
-	}
-
-	
-	m_lastSpeedUpdateTime = currentTime;
-	m_lastProcessedBytes = currentProcessedBytes;
-
-	return m_currentSpeed;
+	return totalSpeed;
 }
 
 QString ProgressView::statusToString(FileStatus status)

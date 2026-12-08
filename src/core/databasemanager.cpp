@@ -179,12 +179,13 @@ bool DatabaseManager::initialize(const QString& dbPath)
     }
 
     
-    cleanupExpiredRecords();
-
-    
     m_connected.storeRelease(1);
     
     m_notConnectedWarned.storeRelease(0);
+
+    
+    
+    cleanupExpiredRecords();
 
     if (isNewDatabase) {
         QString langKey = "app/defaultLanguage";

@@ -67,11 +67,33 @@ Task::~Task()
         }
     }
 
-    if (m_copier) {
-        disconnect(m_copier.get(), nullptr, this, nullptr);
-        m_copier->cancel();
-        m_copier->waitForFinished(1000);
+    releaseCopierSafely(6000);
+}
+
+void Task::releaseCopierSafely(int timeoutMs)
+{
+    if (!m_copier) {
+        return;
     }
+
+    
+    
+    disconnect(m_copier.get(), nullptr, this, nullptr);
+    m_copier->cancel();
+    m_copier->waitForFinished(timeoutMs);
+
+    if (!m_copier->isRunning()) {
+        m_copier.reset();
+        return;
+    }
+
+    
+    
+    
+    qWarning() << "Task: copy thread still running after" << timeoutMs
+               << "ms, keeping FileCopier alive to avoid use-after-free";
+    FileCopier *orphan = m_copier.release();
+    orphan->setParent(nullptr);
 }
 
 void Task::start()
@@ -112,11 +134,7 @@ void Task::start()
     
     if (curStatus == Status::Failed || curStatus == Status::Waiting) {
         m_progress.store(0.0, std::memory_order_relaxed);
-        if (m_copier) {
-            m_copier->cancel();
-            m_copier->waitForFinished(3000);
-        }
-        m_copier.reset();
+        releaseCopierSafely(8000);
 
         if (m_scanFuture.isRunning()) {
             m_scanCancelled.storeRelease(1);
@@ -827,11 +845,30 @@ void Task::generateReports()
 {
     
     
-    bool mhlSkipped = false;
     bool isMhlCompatible = (m_config.checksumAlgorithm == ChecksumAlgorithm::MD5 ||
                             m_config.checksumAlgorithm == ChecksumAlgorithm::XXH64 ||
                             m_config.checksumAlgorithm == ChecksumAlgorithm::XXH3 ||
                             m_config.checksumAlgorithm == ChecksumAlgorithm::XXH128);
+
+    QString incompatibleAlgoName;
+    if (!isMhlCompatible) {
+        switch (m_config.checksumAlgorithm) {
+            case ChecksumAlgorithm::BLAKE3:  incompatibleAlgoName = "BLAKE3"; break;
+            case ChecksumAlgorithm::SHA256:  incompatibleAlgoName = "SHA-256"; break;
+            case ChecksumAlgorithm::FileSize: incompatibleAlgoName = "FileSize"; break;
+            default: incompatibleAlgoName = "Unknown"; break;
+        }
+    }
+
+    
+    struct ReportJob {
+        TaskResult result;
+        QString destPath;
+        QString htmlPath;
+        QString mhlPath;
+        QString txtPath;
+    };
+    QList<ReportJob> jobs;
 
     for (int i = 0; i < m_config.destinationPaths.size(); ++i) {
         const QString& destPath = m_config.destinationPaths[i];
@@ -847,11 +884,8 @@ void Task::generateReports()
             continue;
         }
 
-        ReportConfig reportConfig;
-        reportConfig.outputDirectory = destPath;
-
-        
-        auto generator = std::make_unique<ReportGenerator>(reportConfig);
+        ReportJob job;
+        job.destPath = destPath;
 
         
         
@@ -888,13 +922,7 @@ void Task::generateReports()
             }
             perDestResult.fileResults = std::move(destResults);
         }
-        generator->setTaskResult(perDestResult);
-        connect(generator.get(), &ReportGenerator::errorOccurred, this, [this](const QString& error) {
-            qWarning() << "Task: Report generation failed:" << error;
-            
-            
-            emit errorOccurred(tr("Report generation failed: %1").arg(error));
-        });
+        job.result = perDestResult;
 
         QString subTaskId = QString::number(i);
         QDateTime endTime;
@@ -908,33 +936,53 @@ void Task::generateReports()
         QString fileName = QString("%1_%2").arg(i + 1).arg(timeStr);
         QString basePath = QDir::cleanPath(QDir(destPath).filePath(fileName));
 
-        generator->generateHTML(basePath + ".html");
+        job.htmlPath = basePath + ".html";
+        job.mhlPath = basePath + ".mhl";
+        if (!isMhlCompatible) {
+            job.txtPath = basePath + "_" + incompatibleAlgoName + ".txt";
+        }
+        jobs.append(std::move(job));
+    }
 
-        if (isMhlCompatible) {
-            generator->generateMHL(basePath + ".mhl");
-        } else {
-            mhlSkipped = true;
-            QString algoSuffix;
-            switch (m_config.checksumAlgorithm) {
-                case ChecksumAlgorithm::BLAKE3:   algoSuffix = "BLAKE3"; break;
-                case ChecksumAlgorithm::SHA256:   algoSuffix = "SHA-256"; break;
-                case ChecksumAlgorithm::FileSize: algoSuffix = "FileSize"; break;
-                default: algoSuffix = "Unknown"; break;
+    
+    if (!jobs.isEmpty() && !isMhlCompatible) {
+        emit mhlSkippedDueToIncompatibleAlgorithm(incompatibleAlgoName);
+    }
+
+    if (jobs.isEmpty()) {
+        return;
+    }
+
+    
+    
+    QPointer<Task> safeThis = this;
+    (void)QtConcurrent::run([jobs, safeThis, isMhlCompatible]() {
+        for (const ReportJob& job : jobs) {
+            ReportConfig reportConfig;
+            reportConfig.outputDirectory = job.destPath;
+            
+            auto generator = std::make_unique<ReportGenerator>(reportConfig);
+            generator->setTaskResult(job.result);
+            QObject::connect(generator.get(), &ReportGenerator::errorOccurred, generator.get(),
+                [safeThis](const QString& error) {
+                    QMetaObject::invokeMethod(safeThis, [safeThis, error]() {
+                        if (!safeThis) return;
+                        qWarning() << "Task: Report generation failed:" << error;
+                        
+                        
+                        emit safeThis->errorOccurred(Task::tr("Report generation failed: %1").arg(error));
+                    }, Qt::QueuedConnection);
+                });
+
+            generator->generateHTML(job.htmlPath);
+
+            if (isMhlCompatible) {
+                generator->generateMHL(job.mhlPath);
+            } else {
+                generator->generateChecksumTXT(job.txtPath);
             }
-            generator->generateChecksumTXT(basePath + "_" + algoSuffix + ".txt");
         }
-    }
-
-    if (mhlSkipped) {
-        QString algoName;
-        switch (m_config.checksumAlgorithm) {
-            case ChecksumAlgorithm::BLAKE3:  algoName = "BLAKE3"; break;
-            case ChecksumAlgorithm::SHA256:  algoName = "SHA-256"; break;
-            case ChecksumAlgorithm::FileSize: algoName = "FileSize"; break;
-            default: algoName = "Unknown"; break;
-        }
-        emit mhlSkippedDueToIncompatibleAlgorithm(algoName);
-    }
+    });
 }
 
 void Task::setStatus(Status status)

@@ -51,7 +51,8 @@ void CustomSplashScreen::drawContents(QPainter* painter)
 	QFont font("Segoe UI", 9);
 #endif
 	painter->setFont(font);
-	painter->drawText(rect, m_alignment, m_message);
+	
+	painter->drawText(rect, m_alignment | Qt::TextWordWrap, m_message);
 }
 
 

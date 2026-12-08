@@ -306,7 +306,10 @@ double SystemInfoWorker::getMemoryUsage(qint64& total, qint64& used, qint64& ava
         host_page_size(s_hostPort, &pageSize);
         if (host_statistics64(s_hostPort, HOST_VM_INFO64,
                               (host_info64_t)&vmStats, &count) == KERN_SUCCESS) {
-            available = (vmStats.free_count + vmStats.inactive_count) * pageSize;
+            
+            
+            available = (static_cast<qint64>(vmStats.free_count) + vmStats.inactive_count)
+                * static_cast<qint64>(pageSize);
             used = total - available;
             return static_cast<double>(used) * 100.0 / total;
         }

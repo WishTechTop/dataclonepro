@@ -417,7 +417,7 @@ void LogViewDialog::onClearLog()
         }
 
         
-        deleteLogsFromDb(logIndices);
+        if (!deleteLogsFromDb(logIndices)) return;
 
         
         std::sort(logIndices.begin(), logIndices.end(), std::greater<int>());
@@ -458,7 +458,7 @@ void LogViewDialog::onClearLog()
         flushPendingLogs();
         m_pendingLogQueue.clear();
 
-        clearLogsFromDb();
+        if (!clearLogsFromDb()) return;
 
         m_allLogs.clear();
         m_logTable->setRowCount(0);
@@ -533,10 +533,19 @@ void LogViewDialog::onSaveLog()
 				   << escCsv(entry.typeStr) << "\n";
 		}
 
+		stream.flush();
+		
+		const bool writeOk = (stream.status() == QTextStream::Ok && file.error() == QFileDevice::NoError);
+		const QString writeError = file.errorString();
 		file.close();
 
-		QMetaObject::invokeMethod(self, [self, filePath]() {
+		QMetaObject::invokeMethod(self, [self, filePath, writeOk, writeError]() {
 			if (!self) return;
+			if (!writeOk) {
+				QMessageBox::critical(self, LogViewDialog::tr("Save Failed"),
+					LogViewDialog::tr("Failed to write log file: %1").arg(writeError));
+				return;
+			}
 			QMessageBox::information(self, LogViewDialog::tr("Save Log"),
 				LogViewDialog::tr("Log saved successfully.\n\nFile: %1").arg(filePath));
 		}, Qt::QueuedConnection);
@@ -816,24 +825,28 @@ void LogViewDialog::loadLogsFromDb()
     updatePagination();
 }
 
-void LogViewDialog::clearLogsFromDb()
+bool LogViewDialog::clearLogsFromDb()
 {
     QSqlDatabase db = DatabaseManager::instance().getDatabase();
-    if (!db.isOpen()) return;
+    
+    if (!db.isOpen()) return true;
 
     QSqlQuery query(db);
     if (!query.exec("DELETE FROM log_entries")) {
         qWarning() << "LogViewDialog: Failed to clear logs:" << query.lastError().text();
+        return false;
     }
+    return true;
 }
 
-void LogViewDialog::deleteLogsFromDb(const QList<int>& logIndices)
+bool LogViewDialog::deleteLogsFromDb(const QList<int>& logIndices)
 {
     QSqlDatabase db = DatabaseManager::instance().getDatabase();
-    if (!db.isOpen()) return;
+    
+    if (!db.isOpen()) return true;
 
     QSqlQuery selectQuery(db);
-    if (!selectQuery.exec("SELECT id FROM log_entries ORDER BY id DESC")) return;
+    if (!selectQuery.exec("SELECT id FROM log_entries ORDER BY id DESC")) return false;
 
     QList<qint64> allIds;
     while (selectQuery.next()) {
@@ -850,7 +863,7 @@ void LogViewDialog::deleteLogsFromDb(const QList<int>& logIndices)
                    << "), refusing index-based delete to avoid wrong rows";
         QMessageBox::warning(this, tr("Clear Log"),
             tr("Database is busy, log entries are not fully synced yet. Please try again later."));
-        return;
+        return false;
     }
 
     QList<qint64> idsToDelete;
@@ -860,7 +873,7 @@ void LogViewDialog::deleteLogsFromDb(const QList<int>& logIndices)
         }
     }
 
-    if (idsToDelete.isEmpty()) return;
+    if (idsToDelete.isEmpty()) return true;
 
     bool transactionStarted = db.transaction();
     if (!transactionStarted) {
@@ -893,9 +906,11 @@ void LogViewDialog::deleteLogsFromDb(const QList<int>& logIndices)
             if (!db.commit()) {
                 qWarning() << "LogViewDialog: Failed to commit log clear:" << db.lastError().text();
                 db.rollback();
+                hasError = true;
             }
         }
     }
+    return !hasError;
 }
 
 void LogViewDialog::showLogContextMenu(const QPoint& pos)

@@ -359,66 +359,76 @@ int main(int argc, char* argv[])
 	});
 
 	
+	const QString startupFatalError = mainWindow->startupFatalError();
+	if (!startupFatalError.isEmpty()) {
+		qCritical() << "main: Startup aborted:" << startupFatalError;
+		MainWindow::showStartupFatalError(splash, startupFatalError);
+	}
+
+	
 	QScreen* screen = QGuiApplication::primaryScreen();
 	QRect screenGeometry = screen ? screen->availableGeometry() : QRect(0, 0, 1920, 1080);
 
-	
-	QString msgReady = QCoreApplication::translate("main", "Ready!");
-	splash.showMessage(msgReady, Qt::AlignBottom | Qt::AlignHCenter, QColor("#e8a855"));
-	app.processEvents();
-
-	
-	mainWindow->setGeometry(screenGeometry);
-
-#ifdef Q_OS_WIN
-	
-	HWND hwnd = (HWND)mainWindow->winId();
-
-	
-	LONG exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
-	SetWindowLong(hwnd, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
-
-	
-	SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
-
-	
-	mainWindow->showMaximized();
-
-	
-	for (int i = 0; i < SplashConstants::RENDER_WAIT_ITERATIONS; ++i) {
+	if (startupFatalError.isEmpty()) {
+		
+		QString msgReady = QCoreApplication::translate("main", "Ready!");
+		splash.showMessage(msgReady, Qt::AlignBottom | Qt::AlignHCenter, QColor("#e8a855"));
 		app.processEvents();
-		QThread::msleep(SplashConstants::RENDER_WAIT_MS);
-	}
 
-	
-	splash.close();
-	app.processEvents();
+		
+		mainWindow->setGeometry(screenGeometry);
 
-	
-	for (int alpha = 0; alpha <= 255; alpha += SplashConstants::FADE_STEP) {
-		SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+	#ifdef Q_OS_WIN
+		
+		HWND hwnd = (HWND)mainWindow->winId();
+
+		
+		LONG exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+		SetWindowLong(hwnd, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
+
+		
+		SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+
+		
+		mainWindow->showMaximized();
+
+		
+		for (int i = 0; i < SplashConstants::RENDER_WAIT_ITERATIONS; ++i) {
+			app.processEvents();
+			QThread::msleep(SplashConstants::RENDER_WAIT_MS);
+		}
+
+		
+		splash.close();
 		app.processEvents();
-		QThread::msleep(SplashConstants::FADE_DELAY_MS);
-	}
 
-	
-	SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+		
+		for (int alpha = 0; alpha <= 255; alpha += SplashConstants::FADE_STEP) {
+			SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+			app.processEvents();
+			QThread::msleep(SplashConstants::FADE_DELAY_MS);
+		}
 
-	
-	SetWindowLong(hwnd, GWL_EXSTYLE, exStyle);
+		
+		SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
 
-	
-	mainWindow->activateWindow();
-	mainWindow->raise();
-#else
-	
-	splash.close();
-	mainWindow->showMaximized();
-	mainWindow->activateWindow();
-	mainWindow->raise();
+		
+		SetWindowLong(hwnd, GWL_EXSTYLE, exStyle);
+
+		
+		mainWindow->activateWindow();
+		mainWindow->raise();
+	#else
+		
+		splash.close();
+		mainWindow->showMaximized();
+		mainWindow->activateWindow();
+		mainWindow->raise();
 #endif
+	}
 
-	int result = app.exec();
+	
+	int result = startupFatalError.isEmpty() ? app.exec() : 0;
 
 	
 	

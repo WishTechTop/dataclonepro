@@ -114,7 +114,8 @@ public:
     int getPrimaryFileRecordCount(const QString& taskId);
 
       
-    QList<FileRecord> getPrimaryFileRecordsPaginated(const QString& taskId, int offset, int limit, int totalCount = 0);
+    QList<FileRecord> getPrimaryFileRecordsPaginated(const QString& taskId, int offset, int limit,
+                                                     int totalCount = 0, bool* ok = nullptr);
 
       
     QList<FileRecord> getPrimaryFileRecords(const QString& taskId);

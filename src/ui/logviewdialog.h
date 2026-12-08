@@ -75,8 +75,9 @@ private:
     void saveLogToDb(const LogEntry& entry);
     void flushPendingLogs();
     void loadLogsFromDb();
-    void clearLogsFromDb();
-    void deleteLogsFromDb(const QList<int>& logIndices);
+    
+    bool clearLogsFromDb();
+    bool deleteLogsFromDb(const QList<int>& logIndices);
     void showLogContextMenu(const QPoint& pos);
 
     QTableWidget* m_logTable = nullptr;

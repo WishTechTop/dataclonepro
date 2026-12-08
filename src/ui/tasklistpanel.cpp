@@ -1,4 +1,4 @@
-/*
+﻿/*
  * DataClonePro - Task List Panel Implementation
  * Copyright (C) 2026
  */
@@ -480,6 +480,11 @@ void TaskListPanel::prepareShutdown()
 
 	if (m_timeColumnRefreshTimer) {
 		m_timeColumnRefreshTimer->stop();
+	}
+
+	if (m_progressRefreshTimer) {
+		m_progressRefreshTimer->stop();
+		m_pendingProgressTaskIds.clear();
 	}
 
 	
@@ -1190,6 +1195,11 @@ void TaskListPanel::setupUI()
 	m_timeColumnRefreshTimer = new QTimer(this);
 	m_timeColumnRefreshTimer->setInterval(TIME_COLUMN_REFRESH_INTERVAL_MS);
 	connect(m_timeColumnRefreshTimer, &QTimer::timeout, this, &TaskListPanel::onTimeColumnRefreshTimer);
+
+	
+	m_progressRefreshTimer = new QTimer(this);
+	m_progressRefreshTimer->setSingleShot(true);
+	connect(m_progressRefreshTimer, &QTimer::timeout, this, &TaskListPanel::onProgressRefreshTimer);
 
 	connect(m_taskTree->verticalScrollBar(), &QScrollBar::valueChanged, this, [this, updateScrollBarStyle]() {
 		if (!m_scrollBarVisible) {
@@ -2158,123 +2168,162 @@ void TaskListPanel::onTaskProgressUpdated(const QString& taskId, double progress
 		parentProgressBar->setValue(qBound(0, static_cast<int>(progress * 10), 1000));
 	}
 
+	
+	
+	if (!m_progressRefreshTimer) return;
+	m_pendingProgressTaskIds.insert(taskId);
+	if (m_progressRefreshTimer->isActive()) return;
+
+	int delay = 0;
+	if (m_childRefreshTimer.isValid()) {
+		delay = qMax(0, static_cast<int>(CHILD_REFRESH_INTERVAL_MS - m_childRefreshTimer.elapsed()));
+	}
+	m_progressRefreshTimer->start(delay);
+}
+
+void TaskListPanel::onProgressRefreshTimer()
+{
+	if (m_shuttingDown || m_pendingProgressTaskIds.isEmpty()) return;
+
+	
+	m_childRefreshTimer.start();
+	const QStringList taskIds(m_pendingProgressTaskIds.cbegin(), m_pendingProgressTaskIds.cend());
+	m_pendingProgressTaskIds.clear();
+	for (const QString& taskId : taskIds) {
+		updateTaskProgressDetails(taskId);
+	}
+}
+
+void TaskListPanel::updateTaskProgressDetails(const QString& taskId)
+{
+	QTreeWidgetItem* parentItem = findTaskItem(taskId);
+	if (!parentItem) return;
+
 	bool shouldUpdateDetails = (m_lastDetailUpdateTimer.elapsed() >= DETAIL_UPDATE_INTERVAL_MS);
 	bool shouldUpdateTimeColumns = (m_lastTimeColumnUpdateTimer.elapsed() >= TIME_COLUMN_UPDATE_INTERVAL_MS);
 
 	auto task = m_taskManager->getTask(taskId);
-	if (task) {
-		QList<SubTaskProgress> subTasks = task->getSubTasks();
+	if (!task) return;
 
-		for (int i = 0; i < parentItem->childCount(); ++i) {
-			QTreeWidgetItem* childItem = parentItem->child(i);
-			QString subTaskType = childItem->data(0, Qt::UserRole + 1).toString();
+	
+	
+	const Task::Status status = task->getStatus();
+	const bool isActive = (status == Task::Status::Running || status == Task::Status::Paused);
 
-			QProgressBar* childProgressBar = qobject_cast<QProgressBar*>(m_taskTree->itemWidget(childItem, ColProgressOrFileInfo));
-			if (!childProgressBar) continue;
+	QList<SubTaskProgress> subTasks;
+	if (isActive) {
+		subTasks = task->getSubTasks();
 
-			if (subTaskType != "parent") {
-				int destIndex = subTaskType.toInt();
-				if (destIndex < subTasks.size() && subTasks[destIndex].type == SubTaskType::Copy) {
-					const SubTaskProgress& st = subTasks[destIndex];
-
-					
-					
-					const bool verifyIncluded = task->getConfig().checksumAlgorithm != ChecksumAlgorithm::FileSize;
-					qint64 totalBytes = 0;
-					qint64 copiedBytes = 0;
-					qint64 verifiedBytes = 0;
-					bool allCompleted = true;
-					bool anyFailed = false;
-					for (const FileProgress& fp : st.copyFiles) {
-						totalBytes += fp.size;
-						copiedBytes += fp.bytesCopied;
-						verifiedBytes += fp.verifiedBytes;
-						if (fp.status != FileStatus::Completed && fp.status != FileStatus::Skipped) {
-							allCompleted = false;
+			for (int i = 0; i < parentItem->childCount(); ++i) {
+				QTreeWidgetItem* childItem = parentItem->child(i);
+				QString subTaskType = childItem->data(0, Qt::UserRole + 1).toString();
+	
+				QProgressBar* childProgressBar = qobject_cast<QProgressBar*>(m_taskTree->itemWidget(childItem, ColProgressOrFileInfo));
+				if (!childProgressBar) continue;
+	
+				if (subTaskType != "parent") {
+					int destIndex = subTaskType.toInt();
+					if (destIndex < subTasks.size() && subTasks[destIndex].type == SubTaskType::Copy) {
+						const SubTaskProgress& st = subTasks[destIndex];
+	
+						
+						
+						const bool verifyIncluded = task->getConfig().checksumAlgorithm != ChecksumAlgorithm::FileSize;
+						qint64 totalBytes = 0;
+						qint64 copiedBytes = 0;
+						qint64 verifiedBytes = 0;
+						bool allCompleted = true;
+						bool anyFailed = false;
+						for (const FileProgress& fp : st.copyFiles) {
+							totalBytes += fp.size;
+							copiedBytes += fp.bytesCopied;
+							verifiedBytes += fp.verifiedBytes;
+							if (fp.status != FileStatus::Completed && fp.status != FileStatus::Skipped) {
+								allCompleted = false;
+							}
+							if (fp.status == FileStatus::Failed) {
+								anyFailed = true;
+							}
 						}
-						if (fp.status == FileStatus::Failed) {
-							anyFailed = true;
+	
+						const qint64 workDone = copiedBytes + (verifyIncluded ? verifiedBytes : 0);
+						const qint64 workTotal = totalBytes * (verifyIncluded ? 2 : 1);
+						int copyProgress = workTotal > 0 ? static_cast<int>(workDone * 1000.0 / workTotal) : 0;
+						childProgressBar->setValue(copyProgress);
+	
+						
+						bool isParentPaused = task && task->getStatus() == Task::Status::Paused;
+	
+						if (isParentPaused) {
+							childItem->setText(ColStatus, tr("Paused"));
+							childProgressBar->setStyleSheet("QProgressBar::chunk { background-color: #e8a855; border-radius: 2px; }");
 						}
-					}
-
-					const qint64 workDone = copiedBytes + (verifyIncluded ? verifiedBytes : 0);
-					const qint64 workTotal = totalBytes * (verifyIncluded ? 2 : 1);
-					int copyProgress = workTotal > 0 ? static_cast<int>(workDone * 1000.0 / workTotal) : 0;
-					childProgressBar->setValue(copyProgress);
-
-					
-					bool isParentPaused = task && task->getStatus() == Task::Status::Paused;
-
-					if (isParentPaused) {
-						childItem->setText(ColStatus, tr("Paused"));
-						childProgressBar->setStyleSheet("QProgressBar::chunk { background-color: #e8a855; border-radius: 2px; }");
-					}
-					else if (anyFailed) {
-						childItem->setText(ColStatus, tr("Failed"));
-						childProgressBar->setStyleSheet("QProgressBar::chunk { background-color: #f14c4c; border-radius: 2px; }");
-					}
-					else if (allCompleted) {
-						childItem->setText(ColStatus, tr("Completed"));
-						childProgressBar->setStyleSheet("QProgressBar::chunk { background-color: #7c4dff; border-radius: 2px; }");
-					}
-					else if (copiedBytes > 0) {
-						childItem->setText(ColStatus, tr("Copying"));
-						childProgressBar->setStyleSheet("QProgressBar::chunk { background-color: #7c4dff; border-radius: 2px; }");
-					}
-
-					
-					if (shouldUpdateTimeColumns) {
-						updateSubTaskTimeColumns(childItem, st);
+						else if (anyFailed) {
+							childItem->setText(ColStatus, tr("Failed"));
+							childProgressBar->setStyleSheet("QProgressBar::chunk { background-color: #f14c4c; border-radius: 2px; }");
+						}
+						else if (allCompleted) {
+							childItem->setText(ColStatus, tr("Completed"));
+							childProgressBar->setStyleSheet("QProgressBar::chunk { background-color: #7c4dff; border-radius: 2px; }");
+						}
+						else if (copiedBytes > 0) {
+							childItem->setText(ColStatus, tr("Copying"));
+							childProgressBar->setStyleSheet("QProgressBar::chunk { background-color: #7c4dff; border-radius: 2px; }");
+						}
+	
+						
+						if (shouldUpdateTimeColumns) {
+							updateSubTaskTimeColumns(childItem, st);
+						}
 					}
 				}
 			}
-		}
+	}
 
-		
-		if (shouldUpdateTimeColumns) {
-			updateTaskTimeColumns(parentItem, task);
-			m_lastTimeColumnUpdateTimer.restart();
-		}
+	
+	if (shouldUpdateTimeColumns) {
+		updateTaskTimeColumns(parentItem, task);
+		m_lastTimeColumnUpdateTimer.restart();
+	}
 
-		if (shouldUpdateDetails) {
-			QTreeWidgetItem* currentItem = m_taskTree->currentItem();
-			if (currentItem) {
-				QString currentTaskId = currentItem->data(0, Qt::UserRole).toString();
-				if (currentTaskId == taskId && m_progressView) {
-					m_progressView->setSubTasks(subTasks, task->getConfig().parallelCopy);
-					m_lastDetailUpdateTimer.restart();
+	if (isActive && shouldUpdateDetails) {
+		QTreeWidgetItem* currentItem = m_taskTree->currentItem();
+		if (currentItem) {
+			QString currentTaskId = currentItem->data(0, Qt::UserRole).toString();
+			if (currentTaskId == taskId && m_progressView) {
+				m_progressView->setSubTasks(subTasks, task->getConfig().parallelCopy);
+				m_lastDetailUpdateTimer.restart();
 
-					int activeSubTaskIndex = -1;
-					for (int i = 0; i < subTasks.size(); ++i) {
-						const SubTaskProgress& st = subTasks[i];
-						if (st.type == SubTaskType::Copy) {
+				int activeSubTaskIndex = -1;
+				for (int i = 0; i < subTasks.size(); ++i) {
+					const SubTaskProgress& st = subTasks[i];
+					if (st.type == SubTaskType::Copy) {
 
-							bool hasActiveFile = false;
-							bool allCompleted = true;
-							for (const FileProgress& fp : st.copyFiles) {
-								if (fp.status == FileStatus::Copying || fp.status == FileStatus::Verifying) {
-									hasActiveFile = true;
-									break;
-								}
-								if (fp.status != FileStatus::Completed && fp.status != FileStatus::Skipped) {
-									allCompleted = false;
-								}
-							}
-							if (hasActiveFile) {
-								activeSubTaskIndex = i;
+						bool hasActiveFile = false;
+						bool allCompleted = true;
+						for (const FileProgress& fp : st.copyFiles) {
+							if (fp.status == FileStatus::Copying || fp.status == FileStatus::Verifying) {
+								hasActiveFile = true;
 								break;
 							}
-
-							if (!allCompleted && !st.copyFiles.isEmpty()) {
-								activeSubTaskIndex = i;
-								break;
+							if (fp.status != FileStatus::Completed && fp.status != FileStatus::Skipped) {
+								allCompleted = false;
 							}
 						}
-					}
+						if (hasActiveFile) {
+							activeSubTaskIndex = i;
+							break;
+						}
 
-					if (activeSubTaskIndex >= 0) {
-						m_progressView->setCurrentTab(activeSubTaskIndex);
+						if (!allCompleted && !st.copyFiles.isEmpty()) {
+							activeSubTaskIndex = i;
+							break;
+						}
 					}
+				}
+
+				if (activeSubTaskIndex >= 0) {
+					m_progressView->setCurrentTab(activeSubTaskIndex);
 				}
 			}
 		}
@@ -6877,87 +6926,87 @@ void TaskListPanel::onRestoreTasks(const QStringList& taskIds)
 			}
 		},
 		[this, restoredIds, restoredRecords]() {
-	const QStringList& restoredIdList = *restoredIds;
-	if (restoredIdList.isEmpty()) {
-		return;
-	}
+			const QStringList& restoredIdList = *restoredIds;
+			if (restoredIdList.isEmpty()) {
+				return;
+			}
 
-	addLogEntry(tr("Restored %1 task(s) from archive").arg(restoredIdList.size()), LogType::Info);
+			addLogEntry(tr("Restored %1 task(s) from archive").arg(restoredIdList.size()), LogType::Info);
 
-	QList<TaskRecord> records = *restoredRecords;
+			QList<TaskRecord> records = *restoredRecords;
 
-	
-	auto finishRestore = [this]() {
-		
-		sortTaskIdsByCreateTime();
-
-		setBatchLoading(false);  
-
-		reloadArchiveAfterChange();
-		emit databaseChanged();
-	};
-
-	
-	QStringList failedRestoreIds;
-	QSet<QString> returnedIds;
-	for (const auto& r : records) returnedIds.insert(r.id);
-	for (const QString& id : restoredIdList) {
-		if (!returnedIds.contains(id)) {
-			failedRestoreIds.append(id);
-		}
-	}
-
-	
-	setBatchLoading(true);
-
-	
-	for (const TaskRecord& record : records) {
-		if (record.id.isEmpty()) continue;
-		if (m_taskManager->getTask(record.id)) continue;
-
-		TaskConfig config = record.toTaskConfig();
-		auto task = std::make_shared<Task>(config, record.id);
-		task->setStatus(record.status);
-		task->setTimeInfo(record.startedAt, record.completedAt, record.copyDurationMs, record.avgSpeedMBps);
-		task->setCreateTime(record.createdAt);
-		task->setHistoryStats(record.totalFiles, record.successFiles, record.failedFiles,
-			record.skippedFiles, record.totalBytes, record.copiedBytes,
-			record.startedAt, record.completedAt, record.avgSpeedMBps);
-		task->setHasFileDetails(record.hasFileDetails);
-		task->setArchived(false);  
-		m_taskManager->addTask(task, true);
-		
-		if (!m_taskManager->getTask(record.id)) {
-			failedRestoreIds.append(record.id);
-		}
-	}
-
-	if (failedRestoreIds.isEmpty() || !m_taskRepository) {
-		finishRestore();
-		return;
-	}
-
-	
-	TaskRepository* repo = m_taskRepository;
-	auto reArchivedIds = std::make_shared<QStringList>();
-	runDbOperationInBackground(tr("Archiving tasks..."),
-		[repo, failedRestoreIds, reArchivedIds]() { *reArchivedIds = repo->archiveTasks(failedRestoreIds); },
-		[this, failedRestoreIds, reArchivedIds, finishRestore]() {
-		int reArchivedCount = reArchivedIds->size();
-		if (reArchivedCount < failedRestoreIds.size()) {
 			
+			auto finishRestore = [this]() {
+				
+				sortTaskIdsByCreateTime();
+
+				setBatchLoading(false);  
+
+				reloadArchiveAfterChange();
+				emit databaseChanged();
+				};
+
 			
-			addLogEntry(tr("Failed to restore %1 task(s). %2 re-archived, %3 remain in database (will appear in workspace on next launch).")
-				.arg(failedRestoreIds.size())
-				.arg(reArchivedCount)
-				.arg(failedRestoreIds.size() - reArchivedCount), LogType::Warning);
-		}
-		else {
-			addLogEntry(tr("Failed to restore %1 task(s), they remain in archive.")
-				.arg(failedRestoreIds.size()), LogType::Warning);
-		}
-		finishRestore();
-		});
+			QStringList failedRestoreIds;
+			QSet<QString> returnedIds;
+			for (const auto& r : records) returnedIds.insert(r.id);
+			for (const QString& id : restoredIdList) {
+				if (!returnedIds.contains(id)) {
+					failedRestoreIds.append(id);
+				}
+			}
+
+			
+			setBatchLoading(true);
+
+			
+			for (const TaskRecord& record : records) {
+				if (record.id.isEmpty()) continue;
+				if (m_taskManager->getTask(record.id)) continue;
+
+				TaskConfig config = record.toTaskConfig();
+				auto task = std::make_shared<Task>(config, record.id);
+				task->setStatus(record.status);
+				task->setTimeInfo(record.startedAt, record.completedAt, record.copyDurationMs, record.avgSpeedMBps);
+				task->setCreateTime(record.createdAt);
+				task->setHistoryStats(record.totalFiles, record.successFiles, record.failedFiles,
+					record.skippedFiles, record.totalBytes, record.copiedBytes,
+					record.startedAt, record.completedAt, record.avgSpeedMBps);
+				task->setHasFileDetails(record.hasFileDetails);
+				task->setArchived(false);  
+				m_taskManager->addTask(task, true);
+				
+				if (!m_taskManager->getTask(record.id)) {
+					failedRestoreIds.append(record.id);
+				}
+			}
+
+			if (failedRestoreIds.isEmpty() || !m_taskRepository) {
+				finishRestore();
+				return;
+			}
+
+			
+			TaskRepository* repo = m_taskRepository;
+			auto reArchivedIds = std::make_shared<QStringList>();
+			runDbOperationInBackground(tr("Archiving tasks..."),
+				[repo, failedRestoreIds, reArchivedIds]() { *reArchivedIds = repo->archiveTasks(failedRestoreIds); },
+				[this, failedRestoreIds, reArchivedIds, finishRestore]() {
+					int reArchivedCount = reArchivedIds->size();
+					if (reArchivedCount < failedRestoreIds.size()) {
+						
+						
+						addLogEntry(tr("Failed to restore %1 task(s). %2 re-archived, %3 remain in database (will appear in workspace on next launch).")
+							.arg(failedRestoreIds.size())
+							.arg(reArchivedCount)
+							.arg(failedRestoreIds.size() - reArchivedCount), LogType::Warning);
+					}
+					else {
+						addLogEntry(tr("Failed to restore %1 task(s), they remain in archive.")
+							.arg(failedRestoreIds.size()), LogType::Warning);
+					}
+					finishRestore();
+				});
 		});
 }
 
@@ -7124,8 +7173,8 @@ void TaskListPanel::openDirectory(const QString& path)
 }
 
 void TaskListPanel::runDbOperationInBackground(const QString& message,
-                                               std::function<void()> dbOperation,
-                                               std::function<void()> uiUpdate)
+	std::function<void()> dbOperation,
+	std::function<void()> uiUpdate)
 {
 	
 	++m_bgDeleteCount;
@@ -7158,7 +7207,7 @@ void TaskListPanel::runDbOperationInBackground(const QString& message,
 		
 		ShardManager::ThreadDbScope dbScope;
 		dbOperation();
-	}));
+		}));
 }
 
 void TaskListPanel::onArchiveTasks(const QStringList& taskIds)
@@ -7202,91 +7251,91 @@ void TaskListPanel::onArchiveTasks(const QStringList& taskIds)
 	runDbOperationInBackground(tr("Archiving tasks..."),
 		[repo, archiveableIds, archivedIds]() { *archivedIds = repo->archiveTasks(archiveableIds); },
 		[this, archivedIds, archiveableIds]() {
-		const QStringList& archived = *archivedIds;
-	if (archived.isEmpty()) {
-		addLogEntry(tr("Failed to archive tasks: database operation returned no results."), LogType::Error);
-		QMessageBox::warning(this, tr("Archive Tasks"),
-			tr("Failed to archive the selected task(s). The database operation did not complete successfully. Please check the database connection and try again."));
-		return;
-	}
-
-	addLogEntry(tr("Archived %1 task(s)").arg(archived.size()), LogType::Info);
-
-	if (archived.size() < archiveableIds.size()) {
-		int failedCount = archiveableIds.size() - archived.size();
-		addLogEntry(tr("Warning: %1 of %2 tasks failed to archive")
-			.arg(failedCount).arg(archiveableIds.size()), LogType::Warning);
-		
-		QSet<QString> archivedSet(archived.begin(), archived.end());
-		for (const QString& taskId : archiveableIds) {
-			if (!archivedSet.contains(taskId) && !m_pendingArchiveTaskIds.contains(taskId)) {
-				m_pendingArchiveTaskIds.append(taskId);
-				
-				m_pendingRetryCount[taskId] = 1;
+			const QStringList& archived = *archivedIds;
+			if (archived.isEmpty()) {
+				addLogEntry(tr("Failed to archive tasks: database operation returned no results."), LogType::Error);
+				QMessageBox::warning(this, tr("Archive Tasks"),
+					tr("Failed to archive the selected task(s). The database operation did not complete successfully. Please check the database connection and try again."));
+				return;
 			}
-		}
-		startDbRetryTimer();
-	}
 
-	m_previousSelectedItem = nullptr;
-	m_taskTree->blockSignals(true);
-	m_taskTree->setCurrentItem(nullptr);
-	setBatchLoading(true);
-	for (const QString& taskId : archived) {
-		m_allTaskIds.removeAll(taskId);
-		m_selectedTaskIds.removeAll(taskId);
-		m_savedTaskQueueTaskIds.removeAll(taskId);
-		m_savedArchiveTaskIds.removeAll(taskId);
-		m_executionQueue.removeAll(taskId);
+			addLogEntry(tr("Archived %1 task(s)").arg(archived.size()), LogType::Info);
 
-		QTreeWidgetItem* item = m_taskItemCache.value(taskId, nullptr);
-		m_taskItemCache.remove(taskId);
-		if (item) {
+			if (archived.size() < archiveableIds.size()) {
+				int failedCount = archiveableIds.size() - archived.size();
+				addLogEntry(tr("Warning: %1 of %2 tasks failed to archive")
+					.arg(failedCount).arg(archiveableIds.size()), LogType::Warning);
+				
+				QSet<QString> archivedSet(archived.begin(), archived.end());
+				for (const QString& taskId : archiveableIds) {
+					if (!archivedSet.contains(taskId) && !m_pendingArchiveTaskIds.contains(taskId)) {
+						m_pendingArchiveTaskIds.append(taskId);
+						
+						m_pendingRetryCount[taskId] = 1;
+					}
+				}
+				startDbRetryTimer();
+			}
+
+			m_previousSelectedItem = nullptr;
+			m_taskTree->blockSignals(true);
+			m_taskTree->setCurrentItem(nullptr);
+			setBatchLoading(true);
+			for (const QString& taskId : archived) {
+				m_allTaskIds.removeAll(taskId);
+				m_selectedTaskIds.removeAll(taskId);
+				m_savedTaskQueueTaskIds.removeAll(taskId);
+				m_savedArchiveTaskIds.removeAll(taskId);
+				m_executionQueue.removeAll(taskId);
+
+				QTreeWidgetItem* item = m_taskItemCache.value(taskId, nullptr);
+				m_taskItemCache.remove(taskId);
+				if (item) {
+					
+					QTreeWidgetItem* parent = item->parent();
+					if (parent) {
+						parent->removeChild(item);
+					}
+					else {
+						int index = m_taskTree->indexOfTopLevelItem(item);
+						if (index >= 0) {
+							m_taskTree->takeTopLevelItem(index);
+						}
+					}
+					delete item;
+				}
+				
+				if (m_taskManager && m_taskManager->getTask(taskId)) {
+					if (!m_taskManager->removeTask(taskId)) {
+						qWarning() << "TaskListPanel: Failed to remove task from TaskManager after archive:" << taskId;
+						
+						if (!m_pendingRemoveRetryIds.contains(taskId)) {
+							m_pendingRemoveRetryIds.append(taskId);
+						}
+					}
+				}
+			}
+			m_taskTree->blockSignals(false);
+			setBatchLoading(false);
+
 			
-			QTreeWidgetItem* parent = item->parent();
-			if (parent) {
-				parent->removeChild(item);
+			if (m_archiveLoaded) {
+				reloadArchiveAfterChange();
 			}
 			else {
-				int index = m_taskTree->indexOfTopLevelItem(item);
-				if (index >= 0) {
-					m_taskTree->takeTopLevelItem(index);
-				}
+				int archivedCount = m_taskRepository->getArchivedTaskCount();
+				setArchivedTaskCount(archivedCount);
 			}
-			delete item;
-		}
-		
-		if (m_taskManager && m_taskManager->getTask(taskId)) {
-			if (!m_taskManager->removeTask(taskId)) {
-				qWarning() << "TaskListPanel: Failed to remove task from TaskManager after archive:" << taskId;
-				
-				if (!m_pendingRemoveRetryIds.contains(taskId)) {
-					m_pendingRemoveRetryIds.append(taskId);
-				}
+
+			
+			clearItemSelectionBackground();
+			m_taskTree->viewport()->update();
+			if (m_progressView) {
+				m_progressView->clear();
 			}
-		}
-	}
-	m_taskTree->blockSignals(false);
-	setBatchLoading(false);
-
-	
-	if (m_archiveLoaded) {
-		reloadArchiveAfterChange();
-	}
-	else {
-		int archivedCount = m_taskRepository->getArchivedTaskCount();
-		setArchivedTaskCount(archivedCount);
-	}
-
-	
-	clearItemSelectionBackground();
-	m_taskTree->viewport()->update();
-	if (m_progressView) {
-		m_progressView->clear();
-	}
-	m_lastDisplayedTaskId.clear();
-	updateButtonStates();
-	emit databaseChanged();
+			m_lastDisplayedTaskId.clear();
+			updateButtonStates();
+			emit databaseChanged();
 		});
 }
 

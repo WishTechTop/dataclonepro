@@ -187,6 +187,9 @@ private:
     
     
     void aggregateResultFromCopier();
+    
+    
+    void releaseCopierSafely(int timeoutMs);
 
     QString m_id;
     TaskConfig m_config;

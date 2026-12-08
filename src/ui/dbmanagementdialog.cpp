@@ -1036,6 +1036,9 @@ void DbManagementDialog::onCompactDatabase()
                 ShardManager::instance().refreshAllShardFileSizes();
 
                 
+                if (safeThis->m_shuttingDown.load(std::memory_order_acquire)) return;
+
+                
                 
                 
                 QString msg = DbManagementDialog::tr("Database compaction completed. Excluding the active shard,");

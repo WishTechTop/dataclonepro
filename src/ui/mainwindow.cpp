@@ -11,6 +11,7 @@
 #include "logviewdialog.h"
 #include "settingsdialog.h"
 #include "diskspeedtestdialog.h"
+#include "splashscreen.h"
 #include "systeminfodialog.h"
 #include "statisticsquerydialog.h"
 #include "dbmanagementdialog.h"
@@ -80,6 +81,7 @@
 #include <QScreen>
 #include <QFrame>
 #include <QTimer>
+#include <QSplashScreen>
 #include <QFileDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -809,6 +811,12 @@ void MainWindow::initializeAll(std::function<void(const QString&)> progressCallb
 	initializeDatabase(progressCallback);
 
 	
+	if (!m_startupFatalError.isEmpty()) {
+		SchemaVersionManager::instance().setUpgradeProgressCallback(nullptr);
+		return;
+	}
+
+	
 	if (progressCallback) progressCallback(tr("Initializing hardware fingerprint..."));
 	HardwareFingerprint::instance().initialize();
 
@@ -864,7 +872,25 @@ void MainWindow::initializeAll(std::function<void(const QString&)> progressCallb
 	}
 
 	
+	SchemaVersionManager::instance().setUpgradeProgressCallback(nullptr);
+
+	
 	setWindowTitle(tr("DataClonePro"));
+}
+
+void MainWindow::showStartupFatalError(CustomSplashScreen& splash, const QString& message,
+									  int holdMilliseconds)
+{
+	splash.showMessage(message, Qt::AlignBottom | Qt::AlignHCenter, QColor("#f14c4c"));
+
+	
+	QElapsedTimer fatalTimer;
+	fatalTimer.start();
+	while (fatalTimer.elapsed() < holdMilliseconds) {
+		QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+		QThread::msleep(50);
+	}
+	splash.close();
 }
 
 MainWindow::~MainWindow()
@@ -5276,6 +5302,20 @@ void MainWindow::initializeDatabase(std::function<void(const QString&)> progress
 
 	
 	if (progressCallback) progressCallback(tr("Initializing shard manager..."));
+	
+	auto& schemaManager = SchemaVersionManager::instance();
+	schemaManager.setUpgradeProgressCallback(progressCallback);
+	connect(&schemaManager, &SchemaVersionManager::upgradeError, this,
+		[this](SchemaVersionManager::DatabaseType, int, const QString& reason) {
+			
+			int colon = reason.indexOf(':');
+			const int wideColon = reason.indexOf(QChar(0xFF1A));
+			if (wideColon > 0 && (colon < 0 || wideColon < colon)) colon = wideColon;
+			QString headline = colon > 0 ? reason.left(colon) : reason;
+			while (headline.endsWith('.') || headline.endsWith(QChar(0x3002))) headline.chop(1);
+
+			m_startupFatalError = MainWindow::tr("Database upgrade failed: %1").arg(headline);
+		});
 	bool shardOk = shardManager.initialize();
 	if (!shardOk) {
 		qWarning() << "ShardManager initialization failed";
@@ -5286,12 +5326,24 @@ void MainWindow::initializeDatabase(std::function<void(const QString&)> progress
 	bool dbOk = dbManager.initialize();
 	if (!dbOk) {
 		qWarning() << "DatabaseManager initialization failed";
+		
+		
+		if (m_listPanel) {
+			m_listPanel->addLogEntry(tr("Settings database is unavailable. Settings changed in this session will not be saved."),
+				TaskListPanel::LogType::Error);
+		}
+		
+	}
+
+	
+	disconnect(&schemaManager, &SchemaVersionManager::upgradeError, this, nullptr);
+	if (!m_startupFatalError.isEmpty()) {
+		qWarning() << "MainWindow: Database upgrade failed, stopping startup:" << m_startupFatalError;
+		return;
 	}
 
 	
 	if (!shardOk && !dbOk) {
-		QMessageBox::warning(this, tr("Database Warning"),
-			tr("Failed to initialize database. History tasks will not be available."));
 		
 		qWarning() << "MainWindow: Both ShardManager and DatabaseManager failed to initialize. m_taskRepository will be NULL.";
 		return;

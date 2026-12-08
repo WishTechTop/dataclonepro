@@ -2780,10 +2780,6 @@ bool ShardManager::createRegistryTable(QSqlDatabase& db)
     }
 
     
-    
-    
-    
-    query.exec("ALTER TABLE shard_registry ADD COLUMN is_write_terminated INTEGER DEFAULT 0");
 
     return true;
 }

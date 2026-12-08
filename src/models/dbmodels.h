@@ -228,6 +228,11 @@ struct FileRecord {
         progress.size = fileSize;
         progress.bytesCopied = bytesCopied;
         progress.progress = this->progress;
+        
+        
+        
+        progress.verifiedBytes = (status == FileStatus::Completed || status == FileStatus::Skipped)
+            ? fileSize : 0;
         progress.status = status;
         progress.errorMessage = errorMessage;
         progress.checksum = checksum;

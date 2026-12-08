@@ -1038,6 +1038,26 @@ void DiskSpeedTestDialog::onAverageSpeedUpdated(double writeAvgMBps, double read
     
     m_writeGauge->setAverageSpeed(writeAvgMBps);
     m_readGauge->setAverageSpeed(readAvgMBps);
+
+    if (testCount < kDefaultMaxRounds) {
+        
+        updateDriveLabelText(tr("Round %1 / %2\nTesting: %3 (%4 GB)")
+            .arg(testCount).arg(kDefaultMaxRounds).arg(m_targetPath).arg(m_stressSizeGB));
+        return;
+    }
+
+    
+    m_tester->cancel();
+    m_isRunning = false;
+    updateStartButton();
+    m_settingsBtn->setEnabled(true);
+
+    
+    
+    m_writeGauge->setAverageSpeed(0);
+    m_readGauge->setAverageSpeed(0);
+    updateDriveLabelText(tr("Round %1 / %2\nTest finished. %3 tests completed.")
+        .arg(testCount).arg(kDefaultMaxRounds).arg(testCount));
 }
 
 void DiskSpeedTestDialog::onTestCompleted(const SpeedTestResult& result)

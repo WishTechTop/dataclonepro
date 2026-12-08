@@ -9,6 +9,7 @@
 #include <QElapsedTimer>
 #include <QRandomGenerator>
 #include <QDateTime>
+#include <QUuid>
 #include <QCoreApplication>
 #include <algorithm>
 
@@ -263,7 +264,9 @@ void DiskSpeedWorker::doTest(const QString& directoryPath, qint64 testSizeMB)
     {
         QFileInfo dirInfo(directoryPath);
         
-        QString probeFile = directoryPath + "/.speedtest_probe.tmp";
+        
+        const QString probeSuffix = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        QString probeFile = directoryPath + "/.speedtest_probe_" + probeSuffix + ".tmp";
         QFile probe(probeFile);
         if (!probe.open(QIODevice::WriteOnly)) {
             
@@ -278,7 +281,7 @@ void DiskSpeedWorker::doTest(const QString& directoryPath, qint64 testSizeMB)
                 fallback.mkpath(".");
             }
             
-            QString probeFile2 = fallbackDir + "/.speedtest_probe.tmp";
+            QString probeFile2 = fallbackDir + "/.speedtest_probe_" + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".tmp";
             QFile probe2(probeFile2);
             if (!probe2.open(QIODevice::WriteOnly)) {
                 emit errorOccurred(tr("Cannot write to directory: %1\nTry selecting a subfolder or a different drive.").arg(directoryPath));
@@ -393,6 +396,7 @@ void DiskSpeedWorker::doTest(const QString& directoryPath, qint64 testSizeMB)
         
         
         if (result.readSpeedMBps <= 0.0) {
+            emit errorOccurred(tr("Failed to read the test file. The speed test was stopped."));
             break;
         }
         

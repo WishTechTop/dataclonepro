@@ -141,7 +141,10 @@ private:
     int getRowEndForPage(int page, int totalItems) const;
     void autoSwitchPageIfNeeded(int tabIndex, int activeRow, int totalItems);
     void resetSpeedCalculation();
-    double calculateSlidingWindowSpeed(qint64 currentProcessedBytes);
+    
+    static double calculateSegmentAverageSpeed(qint64 processedBytes, const TaskTimeInfo& timeInfo);
+    
+    double calculateTotalSegmentAverageSpeed() const;
     
 private slots:
     void onTabChanged(int index);
@@ -162,13 +165,8 @@ private:
     QMap<int, PaginationBar*> m_paginationBars;  
     
     
-    static const int SPEED_WINDOW_SIZE = 10;  
-    QList<qint64> m_speedSamples;             
     QList<qint64> m_bytesHistory;             
     QList<qint64> m_timeHistory;              
-    qint64 m_lastProcessedBytes = 0;          
-    qint64 m_lastSpeedUpdateTime = 0;         
-    double m_currentSpeed = 0.0;              
     QDateTime m_taskStartTime;                
     QDateTime m_taskEndTime;                  
     bool m_parallelCopy = false;              
@@ -181,6 +179,7 @@ private:
     QMap<int, ChecksumAlgorithm> m_tabChecksumTypes;  
     QSet<int> m_loadedTabs;                            
     QMap<int, int> m_pendingFetchPages;                
+    int m_lazyGeneration = 0;                          
     QList<QFuture<void>> m_pendingLazyFetches;         
     
     

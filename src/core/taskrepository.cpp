@@ -3564,10 +3564,16 @@ int TaskRepository::getPrimaryFileRecordCount(const QString& taskId)
     return 0;
 }
 
-QList<FileRecord> TaskRepository::getPrimaryFileRecordsPaginated(const QString& taskId, int offset, int limit, int totalCount)
+QList<FileRecord> TaskRepository::getPrimaryFileRecordsPaginated(const QString& taskId, int offset, int limit, int totalCount,
+                                                                   bool* ok)
 {
     QList<FileRecord> result;
-    if (taskId.isEmpty()) return result;
+    if (taskId.isEmpty()) {
+        if (ok) *ok = true;
+        return result;
+    }
+    
+    if (ok) *ok = false;
 
     QSqlDatabase targetDb = findDatabaseForTask(taskId);
 
@@ -3641,6 +3647,8 @@ QList<FileRecord> TaskRepository::getPrimaryFileRecordsPaginated(const QString& 
                    << query.lastError().text();
         return result;
     }
+
+    if (ok) *ok = true;
 
     while (query.next()) {
         result.append(fileRecordFromQuery(query));

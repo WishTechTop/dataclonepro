@@ -88,6 +88,8 @@ void DateRangeWidget::setDateRange(const QDate& start, const QDate& end)
 void DateRangeWidget::setMinimumStartDate(const QDate& date)
 {
     m_globalMinDate = date;
+    
+    resetEditConstraints();
 }
 
 void DateRangeWidget::setMaximumEndDate(const QDate& date)
@@ -113,8 +115,9 @@ void DateRangeWidget::setLocale(const QLocale& locale)
 
 void DateRangeWidget::resetEditConstraints()
 {
-    m_startEdit->setMinimumDate(QDate(1900, 1, 1));
-    m_endEdit->setMinimumDate(QDate(1900, 1, 1));
+    const QDate minDate = m_globalMinDate.isValid() ? m_globalMinDate : QDate(1900, 1, 1);
+    m_startEdit->setMinimumDate(minDate);
+    m_endEdit->setMinimumDate(minDate);
     if (m_globalMaxDate.isValid()) {
         m_startEdit->setMaximumDate(m_globalMaxDate);
         m_endEdit->setMaximumDate(m_globalMaxDate);

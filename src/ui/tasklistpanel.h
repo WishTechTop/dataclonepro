@@ -8,6 +8,8 @@
 
 #include <QWidget>
 #include <QElapsedTimer>
+#include <QSet>
+#include <QTimer>
 #include <QPointer>
 #include <atomic>
 #include <QStyledItemDelegate>
@@ -244,6 +246,8 @@ private slots:
     void onTaskStarted(const QString& taskId);
     void onTaskCompleted(const QString& taskId, bool success);
     void onTaskProgressUpdated(const QString& taskId, double progress);
+    void onProgressRefreshTimer();
+    void updateTaskProgressDetails(const QString& taskId);
     void onTaskStatusChanged(const QString& taskId, Task::Status status);
 
       
@@ -430,6 +434,12 @@ private:
     static constexpr int DETAIL_UPDATE_INTERVAL_MS = 500;  
     QElapsedTimer m_lastTimeColumnUpdateTimer;
     static constexpr int TIME_COLUMN_UPDATE_INTERVAL_MS = 1000;  
+
+    
+    static constexpr int CHILD_REFRESH_INTERVAL_MS = 200;
+    QElapsedTimer m_childRefreshTimer;                
+    QTimer* m_progressRefreshTimer = nullptr;         
+    QSet<QString> m_pendingProgressTaskIds;           
     
     
     QTreeWidgetItem* m_previousSelectedItem = nullptr;

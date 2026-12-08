@@ -19,6 +19,9 @@ public:
 
 	void setMessageOffset(int offset);
 
+	
+	QString currentMessage() const { return m_message; }
+
 	void showMessage(const QString& message, int alignment = Qt::AlignLeft, const QColor& color = Qt::black);
 
 protected:

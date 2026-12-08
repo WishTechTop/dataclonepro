@@ -336,6 +336,33 @@ bool TaskManager::removeTask(const QString& taskId)
     
     std::shared_ptr<Task> heldTask;
     bool needStop = false;
+
+    
+    
+    std::shared_ptr<Task> flushTask;
+    {
+        QMutexLocker locker(&m_mutex);
+        auto it = m_taskIndex.constFind(taskId);
+        if (it != m_taskIndex.constEnd()) {
+            const int idx = it.value();
+            if (idx >= 0 && idx < m_tasks.size()) {
+                const Task::Status st = m_tasks[idx]->getStatus();
+                if ((st == Task::Status::Completed || st == Task::Status::Failed) &&
+                    (m_pendingDbSaveTaskIds.contains(taskId) || m_pendingStatusUpdates.contains(taskId))) {
+                    flushTask = m_tasks[idx];
+                }
+            }
+        }
+    }
+    if (flushTask && m_repository && m_repository->getTaskById(taskId).isValid()) {
+        if (!m_repository->updateTaskStatus(taskId, flushTask->getStatus())) {
+            qWarning() << "TaskManager: Failed to flush terminal status of removed task:" << taskId;
+        }
+        if (!saveTaskResultToDatabaseInternal(flushTask.get(), true)) {
+            qWarning() << "TaskManager: Failed to flush result of removed task:" << taskId;
+        }
+    }
+
     {
         QMutexLocker locker(&m_mutex);
 
@@ -1134,6 +1161,14 @@ void TaskManager::retryPendingDbSaves()
                     resultSaveOk = saveTaskResultToDatabaseInternal(task.get(), true);
                 } else {
                     resultSaveOk = false;
+                    
+                    
+                    {
+                        QMutexLocker locker(&m_mutex);
+                        if (m_taskIndex.contains(taskId)) {
+                            m_pendingDbSaveTaskIds.insert(taskId);
+                        }
+                    }
                     QPointer<TaskManager> safeThis = this;
                     QMetaObject::invokeMethod(safeThis, [safeThis]() {
                         if (!safeThis || safeThis->m_shuttingDown.load()) return;

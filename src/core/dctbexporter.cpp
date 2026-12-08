@@ -44,9 +44,11 @@ static qint64 estimateTaskJsonSize(const QJsonObject& taskObj)
 }
 
   
+
 static QJsonObject serializeTask(const TaskRecord& task, TaskRepository* repo,
                                   const ProgressCallback& onProgress = nullptr,
-                                  std::atomic<bool>* cancelFlag = nullptr)
+                                  std::atomic<bool>* cancelFlag = nullptr,
+                                  QString* outError = nullptr)
 {
     QJsonObject taskObj;
 
@@ -115,7 +117,17 @@ static QJsonObject serializeTask(const TaskRecord& task, TaskRepository* repo,
             int totalExported = 0;
             forever {
                 if (cancelFlag && cancelFlag->load()) break;
-                QList<FileRecord> page = repo->getPrimaryFileRecordsPaginated(task.id, offset, PAGE_SIZE);
+                
+                bool pageOk = true;
+                QList<FileRecord> page = repo->getPrimaryFileRecordsPaginated(task.id, offset, PAGE_SIZE, 0, &pageOk);
+                if (!pageOk) {
+                    if (outError) {
+                        *outError = QCoreApplication::translate("DctbExporter",
+                            "Failed to read the file records of task \"%1\". Export aborted.")
+                                        .arg(task.name);
+                    }
+                    break;
+                }
                 if (page.isEmpty()) break;
                 for (const FileRecord& fr : page) {
                     QJsonObject frObj;
@@ -407,6 +419,9 @@ ExportResult exportTasksSmart(
                        << "(estimate was" << currentChunkSize << ")";
         }
 
+        
+        result.filePaths.append(filePath);
+
         if (!writeJsonToFile(filePath, rootResult.jsonBytes, &result.errorMessage)) {
             return false;
         }
@@ -421,7 +436,6 @@ ExportResult exportTasksSmart(
             }
         }
 
-        result.filePaths.append(filePath);
         result.taskCounts.append(currentChunkTaskCount);
         result.fileCount++;
 
@@ -483,13 +497,22 @@ ExportResult exportTasksSmart(
             };
         }
 
-        QJsonObject taskObj = serializeTask(completedTasks[i], repo, onProgress, cancelFlag);
+        QString serializeError;
+        QJsonObject taskObj = serializeTask(completedTasks[i], repo, onProgress, cancelFlag, &serializeError);
 
         
         if (cancelFlag && cancelFlag->load()) {
             cleanupFiles();
             if (safeProgress) safeProgress->close();
             result.cancelled = true;
+            return result;
+        }
+
+        
+        if (!serializeError.isEmpty()) {
+            result.errorMessage = serializeError;
+            cleanupFiles();
+            if (safeProgress) safeProgress->close();
             return result;
         }
 

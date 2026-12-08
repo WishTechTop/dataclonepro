@@ -267,11 +267,15 @@ QString HardwareFingerprint::getSystemInfo() const
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, 
                       L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
                       0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-        wchar_t productId[256];
+        
+        wchar_t productId[256] = {};
         DWORD dataSize = sizeof(productId);
         if (RegQueryValueExW(hKey, L"ProductId", nullptr, nullptr, 
                             (LPBYTE)productId, &dataSize) == ERROR_SUCCESS) {
-            systemInfo += "_" + QString::fromWCharArray(productId);
+            
+            int len = static_cast<int>(dataSize / sizeof(WCHAR));
+            if (len > 0 && productId[len - 1] == L'\0') --len;
+            systemInfo += "_" + QString::fromWCharArray(productId, len);
         }
         RegCloseKey(hKey);
     }

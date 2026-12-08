@@ -451,6 +451,9 @@ void NotificationService::processSmtpResponse()
             
         case WaitingForStartTls:
             if (code == 220) {
+                
+                
+                disconnect(m_socket, &QSslSocket::encrypted, this, nullptr);
                 m_socket->startClientEncryption();
                 
                 connect(m_socket, &QSslSocket::encrypted, this, [this]() {
