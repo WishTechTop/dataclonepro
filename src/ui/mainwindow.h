@@ -72,6 +72,8 @@ private slots:
     void onAbout();
     void onTaskCreated();
     void onTaskStarting();
+    
+    void updateDatabaseMenuActions();
 
 private:
     void setupUI();
@@ -91,6 +93,14 @@ private:
 
       
     bool canOpenDatabaseOperation(const QString& title);
+
+      
+    bool isDatabaseOperationBlocked() const;
+
+    
+    QAction* m_importTasksAction = nullptr;
+    QAction* m_exportTasksAction = nullptr;
+    QAction* m_dbManagementAction = nullptr;
     
       
     void ensureWindowVisible();

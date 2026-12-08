@@ -93,6 +93,7 @@ bool isSameOrInside(const QString& childIn, const QString& parentIn)
 
 
 
+
 QString resolvePathWithLinks(const QString& path)
 {
     const QString p = QDir::cleanPath(QDir::fromNativeSeparators(path));
@@ -174,6 +175,60 @@ bool isSameFileEntry(const QString& pathA, const QString& pathB)
 #endif
 }
 
+
+constexpr const char* DEST_TEMP_SUFFIX = ".dataclone_tmp";
+
+  
+class DestWriteTarget
+{
+public:
+    DestWriteTarget(const QString& dest, qint64 fileSize)
+        : m_dest(dest), m_writePath(dest)
+    {
+        const QFileInfo info(dest);
+        if (!info.exists() || info.isDir() || info.isSymLink()) return;
+
+        const QStorageInfo storage(info.absolutePath());
+        if (storage.isValid() && storage.bytesAvailable() < fileSize + 16LL * 1024 * 1024) {
+            return;
+        }
+        m_writePath = dest + DEST_TEMP_SUFFIX;
+        m_useTemp = true;
+    }
+
+    const QString& writePath() const { return m_writePath; }
+    bool useTemp() const { return m_useTemp; }
+
+    
+    void inheritPermissions() const
+    {
+        if (m_useTemp) QFile::setPermissions(m_writePath, QFile::permissions(m_dest) | QFile::WriteOwner);
+    }
+
+    
+    bool commit()
+    {
+        if (!m_useTemp) return true;
+        m_useTemp = false;
+
+        
+        if (!QFileInfo(m_dest).isWritable()) {
+            QFile::setPermissions(m_dest, QFile::permissions(m_dest) | QFile::WriteOwner);
+        }
+        if (QFile::rename(m_writePath, m_dest)) {
+            return true;
+        }
+        
+        const bool replaced = QFile::remove(m_dest) && QFile::rename(m_writePath, m_dest);
+        if (!replaced) QFile::remove(m_writePath);
+        return replaced;
+    }
+
+private:
+    QString m_dest;
+    QString m_writePath;
+    bool m_useTemp = false;
+};
 } 
 
 FileCopier::FileCopier(const CopyConfig& config, QObject *parent)
@@ -1575,13 +1630,17 @@ void FileCopier::copyToAllDestinationsParallel()
         
         std::vector<std::unique_ptr<QFile>> destFiles(destCount);
         
+        std::vector<std::unique_ptr<DestWriteTarget>> writeTargets(destCount);
+        
         QVector<bool> opened(destCount, false);
         bool openFailed = false;
         for (int d = 0; d < destCount; ++d) {
             if (skipDest[d]) continue;
-            destFiles[d] = std::make_unique<QFile>(destFilePaths[d]);
+            writeTargets[d] = std::make_unique<DestWriteTarget>(destFilePaths[d], srcFile.size());
+            destFiles[d] = std::make_unique<QFile>(writeTargets[d]->writePath());
             if (destFiles[d]->open(QIODevice::WriteOnly)) {
                 opened[d] = true;
+                writeTargets[d]->inheritPermissions();
             } else {
                 openFailed = true;
                 QMutexLocker locker(&m_progressMutex);
@@ -1793,6 +1852,20 @@ void FileCopier::copyToAllDestinationsParallel()
                 }
 #endif
                 
+            }
+        }
+
+        
+        
+        if (copySuccess) {
+            for (int d = 0; d < destCount; ++d) {
+                if (skipDest[d] || !writeTargets[d]) continue;
+                destFiles[d]->close();
+                if (!writeTargets[d]->commit()) {
+                    qWarning() << "FileCopier: Failed to replace existing dest file:" << destFilePaths[d];
+                    copySuccess = false;
+                    break;
+                }
             }
         }
         
@@ -2085,7 +2158,7 @@ void FileCopier::updateFileProgress(int destIndex, const QString& srcPath,
     }
 }
 
-bool FileCopier::copyFileOptimized(int destIndex, const QString& src, 
+bool FileCopier::copyFileOptimized(int destIndex, const QString& src,
                                    const QString& dest, QString& srcChecksum)
 {
     QPointer<FileCopier> safeThis = m_safeThis;
@@ -2095,8 +2168,9 @@ bool FileCopier::copyFileOptimized(int destIndex, const QString& src,
                    << "error:" << srcFile.errorString();
         return false;
     }
-    
-    QFile destFile(dest);
+
+    DestWriteTarget writeTarget(dest, srcFile.size());
+    QFile destFile(writeTarget.writePath());
     if (!destFile.open(QIODevice::WriteOnly)) {
         QFileInfo destInfo(dest);
         if (destInfo.exists() && !destInfo.isWritable()) {
@@ -2114,6 +2188,7 @@ bool FileCopier::copyFileOptimized(int destIndex, const QString& src,
             return false;
         }
     }
+    writeTarget.inheritPermissions();
     
     qint64 fileSize = srcFile.size();
     
@@ -2260,6 +2335,11 @@ bool FileCopier::copyFileOptimized(int destIndex, const QString& src,
 #endif
     destFile.close();
     srcFile.close();
+    
+    if (!writeTarget.commit()) {
+        qWarning() << "FileCopier: Failed to replace existing dest file:" << dest;
+        return false;
+    }
     
     return true;
 }

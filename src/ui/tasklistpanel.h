@@ -217,6 +217,7 @@ signals:
     void databaseChanged();  
     void exportRequested();  
     void rollbackCompletedForExit();  
+    void backgroundOperationStateChanged();  
 
 public:
       

@@ -1065,6 +1065,11 @@ QSqlDatabase ShardManager::createTemporaryConnection(const QString& dbPath, cons
                         QMutexLocker tempLocker(&m_tempConnMutex);
                         m_tempConnNames.insert(reusedConnName);
                     }
+                    
+                    {
+                        QMutexLocker connLocker(&m_connTrackerMutex);
+                        m_threadConnOwners[reusedConnName] = threadId;
+                    }
 
                     auto& svm = SchemaVersionManager::instance();
                     QSqlQuery pragmaQuery(reusedDb);
@@ -1114,6 +1119,13 @@ QSqlDatabase ShardManager::createTemporaryConnection(const QString& dbPath, cons
     {
         QMutexLocker tempLocker(&m_tempConnMutex);
         m_tempConnNames.insert(connName);
+    }
+    
+    
+    
+    {
+        QMutexLocker connLocker(&m_connTrackerMutex);
+        m_threadConnOwners[connName] = threadId;
     }
     
     registerConnToPath(connName, dbPath);
@@ -1980,7 +1992,9 @@ void ShardManager::vacuumPendingShards()
             {
                 QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", connName);
                 db.setDatabaseName(path);
-                db.setConnectOptions("QSQLITE_BUSY_TIMEOUT=30000");
+                
+                
+                db.setConnectOptions("QSQLITE_BUSY_TIMEOUT=5000");
 
                 if (db.open()) {
                     qint64 beforeSize = QFileInfo(path).size();

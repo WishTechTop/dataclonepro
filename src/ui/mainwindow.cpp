@@ -4032,22 +4032,34 @@ void MainWindow::onStatisticsQuery()
 	});
 }
 
-bool MainWindow::canOpenDatabaseOperation(const QString& title)
+bool MainWindow::isDatabaseOperationBlocked() const
 {
 	
 	if (m_taskManager && (m_taskManager->isProcessing() || m_taskManager->getCurrentTask())) {
-		QMessageBox::information(this, title,
-			tr("A task is running. Please open this after the task completes."));
-		return false;
+		return true;
 	}
 	
 	if (m_listPanel && m_listPanel->isAnyBackgroundOperation()) {
-		QMessageBox::information(this, title,
-			tr("A task is running. Please open this after the task completes."));
-		return false;
+		return true;
 	}
 	
 	if (m_isImporting.load() || m_isExporting.load()) {
+		return true;
+	}
+	return false;
+}
+
+void MainWindow::updateDatabaseMenuActions()
+{
+	const bool blocked = isDatabaseOperationBlocked();
+	if (m_importTasksAction) m_importTasksAction->setEnabled(!blocked);
+	if (m_exportTasksAction) m_exportTasksAction->setEnabled(!blocked);
+	if (m_dbManagementAction) m_dbManagementAction->setEnabled(!blocked);
+}
+
+bool MainWindow::canOpenDatabaseOperation(const QString& title)
+{
+	if (isDatabaseOperationBlocked()) {
 		QMessageBox::information(this, title,
 			tr("A task is running. Please open this after the task completes."));
 		return false;
@@ -4866,16 +4878,20 @@ void MainWindow::setupMenuBar()
 
 	fileMenu->addSeparator();
 
-	QAction* importTasksAction = fileMenu->addAction(tr("&Import Tasks..."));
-	connect(importTasksAction, &QAction::triggered, this, &MainWindow::onImportTasks);
+	m_importTasksAction = fileMenu->addAction(tr("&Import Tasks..."));
+	connect(m_importTasksAction, &QAction::triggered, this, &MainWindow::onImportTasks);
 
-	QAction* exportTasksAction = fileMenu->addAction(tr("&Export Tasks..."));
-	connect(exportTasksAction, &QAction::triggered, this, &MainWindow::onExportTasks);
+	m_exportTasksAction = fileMenu->addAction(tr("&Export Tasks..."));
+	connect(m_exportTasksAction, &QAction::triggered, this, &MainWindow::onExportTasks);
 
 	fileMenu->addSeparator();
 
-	QAction* dbManagementAction = fileMenu->addAction(tr("&Database Management..."));
-	connect(dbManagementAction, &QAction::triggered, this, &MainWindow::onDbManagement);
+	m_dbManagementAction = fileMenu->addAction(tr("&Database Management..."));
+	connect(m_dbManagementAction, &QAction::triggered, this, &MainWindow::onDbManagement);
+
+	
+	updateDatabaseMenuActions();
+	connect(fileMenu, &QMenu::aboutToShow, this, &MainWindow::updateDatabaseMenuActions);
 
 	fileMenu->addSeparator();
 
@@ -5075,6 +5091,14 @@ void MainWindow::setupConnections()
 					m_separator->setAnimating(false);
 			}
 		});
+
+	
+	connect(m_taskManager, &TaskManager::taskStarted, this, &MainWindow::updateDatabaseMenuActions);
+	connect(m_taskManager, &TaskManager::taskCompleted, this, &MainWindow::updateDatabaseMenuActions);
+	connect(m_taskManager, &TaskManager::taskStatusChanged, this,
+		[this](const QString&, Task::Status) { updateDatabaseMenuActions(); });
+	connect(m_listPanel, &TaskListPanel::backgroundOperationStateChanged,
+		this, &MainWindow::updateDatabaseMenuActions);
 
 	
 	connect(m_taskManager, &TaskManager::allTasksCompleted, this, [this]() {
@@ -5301,8 +5325,6 @@ void MainWindow::initializeDatabase(std::function<void(const QString&)> progress
 	DatabaseManager& dbManager = DatabaseManager::instance();
 
 	
-	if (progressCallback) progressCallback(tr("Initializing shard manager..."));
-	
 	auto& schemaManager = SchemaVersionManager::instance();
 	schemaManager.setUpgradeProgressCallback(progressCallback);
 	connect(&schemaManager, &SchemaVersionManager::upgradeError, this,
@@ -5316,11 +5338,9 @@ void MainWindow::initializeDatabase(std::function<void(const QString&)> progress
 
 			m_startupFatalError = MainWindow::tr("Database upgrade failed: %1").arg(headline);
 		});
-	bool shardOk = shardManager.initialize();
-	if (!shardOk) {
-		qWarning() << "ShardManager initialization failed";
-	}
 
+	
+	
 	
 	if (progressCallback) progressCallback(tr("Initializing settings database..."));
 	bool dbOk = dbManager.initialize();
@@ -5333,6 +5353,16 @@ void MainWindow::initializeDatabase(std::function<void(const QString&)> progress
 				TaskListPanel::LogType::Error);
 		}
 		
+	}
+
+	
+	bool shardOk = false;
+	if (m_startupFatalError.isEmpty()) {
+		if (progressCallback) progressCallback(tr("Initializing shard manager..."));
+		shardOk = shardManager.initialize();
+		if (!shardOk) {
+			qWarning() << "ShardManager initialization failed";
+		}
 	}
 
 	

@@ -3147,6 +3147,9 @@ void TaskListPanel::updateBackgroundIndicator()
 		bool hasSelection = m_archiveTree->selectedItems().count() > 0;
 		m_removeBtn->setEnabled(hasSelection);
 	}
+
+	
+	emit backgroundOperationStateChanged();
 }
 
 void TaskListPanel::startDbRetryTimer()

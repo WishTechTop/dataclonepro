@@ -15,6 +15,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QDebug>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <algorithm>
 #include <QtConcurrent>
@@ -47,6 +48,61 @@ static QString escapeLikeWildcards(const QString& input)
     escaped.replace(QLatin1Char('_'), QStringLiteral("\\_"));
     return escaped;
 }
+
+
+static constexpr int DB_RETRY_BUDGET_MS = 5000;
+static constexpr int DB_RETRY_DELAY_MS = 200;
+
+  
+class DbRetryBudget
+{
+public:
+    DbRetryBudget() { m_elapsed.start(); }
+    ~DbRetryBudget()
+    {
+        
+        for (const QSqlDatabase& db : m_shrunkDbs) {
+            if (!db.isValid() || !db.isOpen()) continue;
+            QSqlQuery q(db);
+            q.exec(QStringLiteral("PRAGMA busy_timeout = %1").arg(m_originalTimeoutMs));
+        }
+    }
+    DbRetryBudget(const DbRetryBudget&) = delete;
+    DbRetryBudget& operator=(const DbRetryBudget&) = delete;
+
+    
+    bool canRetry() const
+    {
+        return m_elapsed.elapsed() + DB_RETRY_DELAY_MS < DB_RETRY_BUDGET_MS;
+    }
+
+    
+    bool waitForRetry(const QSqlDatabase& db)
+    {
+        if (!canRetry()) return false;
+        QThread::msleep(DB_RETRY_DELAY_MS);
+        const qint64 left = DB_RETRY_BUDGET_MS - m_elapsed.elapsed();
+        if (left <= 0 || !db.isValid() || !db.isOpen()) return false;
+        if (m_shrunkDbs.isEmpty()) {
+            
+            QSqlQuery q(db);
+            if (q.exec(QStringLiteral("PRAGMA busy_timeout")) && q.next()) {
+                m_originalTimeoutMs = q.value(0).toInt();
+            }
+        }
+        const bool alreadyShrunk = std::any_of(m_shrunkDbs.cbegin(), m_shrunkDbs.cend(),
+            [&db](const QSqlDatabase& d) { return d.connectionName() == db.connectionName(); });
+        if (!alreadyShrunk) m_shrunkDbs.append(db);
+        QSqlQuery q(db);
+        q.exec(QStringLiteral("PRAGMA busy_timeout = %1").arg(static_cast<int>(left)));
+        return true;
+    }
+
+private:
+    QElapsedTimer m_elapsed;
+    QList<QSqlDatabase> m_shrunkDbs;
+    int m_originalTimeoutMs = 5000;
+};
 
 
 static constexpr int MAX_SEARCH_RESULTS = 2000;
@@ -1833,7 +1889,7 @@ QStringList TaskRepository::archiveTasks(const QStringList& taskIds)
     QSet<QString> remainingIds(taskIds.begin(), taskIds.end());
 
     constexpr int MAX_RETRIES = 10;
-    constexpr int RETRY_DELAY_MS = 500;
+    DbRetryBudget budget;
 
     constexpr int BATCH_SIZE = 500;
 
@@ -1864,15 +1920,13 @@ QStringList TaskRepository::archiveTasks(const QStringList& taskIds)
             
             bool batchOk = false;
             for (int retry = 0; retry < MAX_RETRIES && !batchOk; ++retry) {
-                if (retry > 0) {
-                    QThread::msleep(RETRY_DELAY_MS);
-                }
+                if (retry > 0 && !budget.waitForRetry(database)) break;
 
                 if (!database.transaction()) {
                     QString errText = database.lastError().text();
                     bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                     errText.contains("busy", Qt::CaseInsensitive);
-                    if (isLocked && retry < MAX_RETRIES - 1) continue;
+                    if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) continue;
                     break;
                 }
 
@@ -1923,7 +1977,7 @@ QStringList TaskRepository::archiveTasks(const QStringList& taskIds)
                         bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                         errText.contains("busy", Qt::CaseInsensitive);
                         database.rollback();
-                        if (isLocked && retry < MAX_RETRIES - 1) continue;
+                        if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) continue;
                         break;
                     }
                 } else {
@@ -1931,7 +1985,7 @@ QStringList TaskRepository::archiveTasks(const QStringList& taskIds)
                     database.rollback();
                     bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                     errText.contains("busy", Qt::CaseInsensitive);
-                    if (isLocked && retry < MAX_RETRIES - 1) continue;
+                    if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) continue;
                     break;
                 }
             }
@@ -1977,7 +2031,7 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
     QStringList errorDetails;
 
     constexpr int MAX_RETRIES = 3;
-    constexpr int RETRY_DELAY_MS = 200;
+    DbRetryBudget budget;
 
     
     constexpr int BATCH_SIZE = 500;
@@ -2016,14 +2070,14 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
             }
             bool probeOk = false;
             for (int probeRetry = 0; probeRetry < MAX_RETRIES && !probeOk; ++probeRetry) {
-                if (probeRetry > 0) QThread::msleep(RETRY_DELAY_MS);
+                if (probeRetry > 0 && !budget.waitForRetry(database)) break;
                 if (probe.exec()) {
                     probeOk = true;
                 } else {
                     QString probeErr = probe.lastError().text();
                     bool probeLocked = probeErr.contains("locked", Qt::CaseInsensitive) ||
                                        probeErr.contains("busy", Qt::CaseInsensitive);
-                    if (probeLocked && probeRetry < MAX_RETRIES - 1) {
+                    if (probeLocked && probeRetry < MAX_RETRIES - 1 && budget.canRetry()) {
                         qWarning() << "TaskRepository: moveTasksToArchive probe DB locked, retry"
                                    << (probeRetry + 1) << "/" << MAX_RETRIES;
                         continue;
@@ -2043,15 +2097,13 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
             
             bool batchOk = false;
             for (int retry = 0; retry < MAX_RETRIES && !batchOk; ++retry) {
-                if (retry > 0) {
-                    QThread::msleep(RETRY_DELAY_MS);
-                }
+                if (retry > 0 && !budget.waitForRetry(database)) break;
 
                 if (!database.transaction()) {
                     QString errText = database.lastError().text();
                     bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                     errText.contains("busy", Qt::CaseInsensitive);
-                    if (isLocked && retry < MAX_RETRIES - 1) {
+                    if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) {
                         qWarning() << "TaskRepository: moveTasksToArchive DB locked, retry"
                                    << (retry + 1) << "/" << MAX_RETRIES;
                         continue;
@@ -2108,7 +2160,7 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
                         bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                         errText.contains("busy", Qt::CaseInsensitive);
                         database.rollback();
-                        if (isLocked && retry < MAX_RETRIES - 1) {
+                        if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) {
                             qWarning() << "TaskRepository: moveTasksToArchive commit DB locked, retry"
                                        << (retry + 1) << "/" << MAX_RETRIES;
                             continue;
@@ -2127,7 +2179,7 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
                     database.rollback();
                     bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                     errText.contains("busy", Qt::CaseInsensitive);
-                    if (isLocked && retry < MAX_RETRIES - 1) {
+                    if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) {
                         qWarning() << "TaskRepository: moveTasksToArchive query DB locked, retry"
                                    << (retry + 1) << "/" << MAX_RETRIES;
                         continue;
@@ -2194,7 +2246,7 @@ int TaskRepository::restoreTasksFromArchive(const QStringList& taskIds, QStringL
     QStringList restoredIds;
 
     constexpr int MAX_RETRIES = 3;
-    constexpr int RETRY_DELAY_MS = 200;
+    DbRetryBudget budget;
     constexpr int BATCH_SIZE = 500;
 
     for (QSqlDatabase database : databases) {
@@ -2250,15 +2302,13 @@ int TaskRepository::restoreTasksFromArchive(const QStringList& taskIds, QStringL
             
             bool batchOk = false;
             for (int retry = 0; retry < MAX_RETRIES && !batchOk; ++retry) {
-                if (retry > 0) {
-                    QThread::msleep(RETRY_DELAY_MS);
-                }
+                if (retry > 0 && !budget.waitForRetry(database)) break;
 
                 if (!database.transaction()) {
                     QString errText = database.lastError().text();
                     bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                     errText.contains("busy", Qt::CaseInsensitive);
-                    if (isLocked && retry < MAX_RETRIES - 1) continue;
+                    if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) continue;
                     break;
                 }
 
@@ -2319,7 +2369,7 @@ int TaskRepository::restoreTasksFromArchive(const QStringList& taskIds, QStringL
                         bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                         errText.contains("busy", Qt::CaseInsensitive);
                         database.rollback();
-                        if (isLocked && retry < MAX_RETRIES - 1) continue;
+                        if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) continue;
                         break;
                     }
                 } else {
@@ -2327,7 +2377,7 @@ int TaskRepository::restoreTasksFromArchive(const QStringList& taskIds, QStringL
                     database.rollback();
                     bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                     errText.contains("busy", Qt::CaseInsensitive);
-                    if (isLocked && retry < MAX_RETRIES - 1) continue;
+                    if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) continue;
                     break;
                 }
             }
@@ -2351,7 +2401,7 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
     QStringList errorDetails;  
 
     constexpr int MAX_RETRIES = 10;
-    constexpr int RETRY_DELAY_MS = 500;
+    DbRetryBudget budget;
 
     
     QHash<QString, QStringList> shardToTaskIds;  
@@ -2400,15 +2450,13 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
             
             bool batchOk = false;
             for (int retry = 0; retry < MAX_RETRIES && !batchOk; ++retry) {
-                if (retry > 0) {
-                    QThread::msleep(RETRY_DELAY_MS);
-                }
+                if (retry > 0 && !budget.waitForRetry(targetDb)) break;
 
                 if (!targetDb.transaction()) {
                     QString errText = targetDb.lastError().text();
                     bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                     errText.contains("busy", Qt::CaseInsensitive);
-                    if (isLocked && retry < MAX_RETRIES - 1) {
+                    if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) {
                         qWarning() << "TaskRepository: softDeleteTasks DB locked on cached shard, retry"
                                    << (retry + 1) << "/" << MAX_RETRIES;
                         continue;
@@ -2465,7 +2513,7 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
                         bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                         errText.contains("busy", Qt::CaseInsensitive);
                         targetDb.rollback();
-                        if (isLocked && retry < MAX_RETRIES - 1) {
+                        if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) {
                             qWarning() << "TaskRepository: softDeleteTasks commit DB locked, retry"
                                        << (retry + 1) << "/" << MAX_RETRIES;
                             continue;
@@ -2484,7 +2532,7 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
                     targetDb.rollback();
                     bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                     errText.contains("busy", Qt::CaseInsensitive);
-                    if (isLocked && retry < MAX_RETRIES - 1) {
+                    if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) {
                         qWarning() << "TaskRepository: softDeleteTasks query DB locked on cached shard, retry"
                                    << (retry + 1) << "/" << MAX_RETRIES;
                         continue;
@@ -2558,14 +2606,14 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
                 }
                 bool probeOk = false;
                 for (int probeRetry = 0; probeRetry < MAX_RETRIES && !probeOk; ++probeRetry) {
-                    if (probeRetry > 0) QThread::msleep(RETRY_DELAY_MS);
+                    if (probeRetry > 0 && !budget.waitForRetry(database)) break;
                     if (probe.exec()) {
                         probeOk = true;
                     } else {
                         QString probeErr = probe.lastError().text();
                         bool probeLocked = probeErr.contains("locked", Qt::CaseInsensitive) ||
                                            probeErr.contains("busy", Qt::CaseInsensitive);
-                        if (probeLocked && probeRetry < MAX_RETRIES - 1) {
+                        if (probeLocked && probeRetry < MAX_RETRIES - 1 && budget.canRetry()) {
                             qWarning() << "TaskRepository: softDeleteTasks probe DB locked, retry"
                                        << (probeRetry + 1) << "/" << MAX_RETRIES;
                             continue;
@@ -2585,15 +2633,13 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
                 
                 bool batchOk = false;
                 for (int retry = 0; retry < MAX_RETRIES && !batchOk; ++retry) {
-                    if (retry > 0) {
-                        QThread::msleep(RETRY_DELAY_MS);
-                    }
+                    if (retry > 0 && !budget.waitForRetry(database)) break;
 
                     if (!database.transaction()) {
                         QString errText = database.lastError().text();
                         bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                         errText.contains("busy", Qt::CaseInsensitive);
-                        if (isLocked && retry < MAX_RETRIES - 1) {
+                        if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) {
                             qWarning() << "TaskRepository: softDeleteTasks DB locked on shard, retry"
                                        << (retry + 1) << "/" << MAX_RETRIES;
                             continue;
@@ -2650,7 +2696,7 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
                             bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                             errText.contains("busy", Qt::CaseInsensitive);
                             database.rollback();
-                            if (isLocked && retry < MAX_RETRIES - 1) {
+                            if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) {
                                 qWarning() << "TaskRepository: softDeleteTasks commit DB locked, retry"
                                            << (retry + 1) << "/" << MAX_RETRIES;
                                 continue;
@@ -2669,7 +2715,7 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
                         database.rollback();
                         bool isLocked = errText.contains("locked", Qt::CaseInsensitive) ||
                                         errText.contains("busy", Qt::CaseInsensitive);
-                        if (isLocked && retry < MAX_RETRIES - 1) {
+                        if (isLocked && retry < MAX_RETRIES - 1 && budget.canRetry()) {
                             qWarning() << "TaskRepository: softDeleteTasks query DB locked, retry"
                                        << (retry + 1) << "/" << MAX_RETRIES;
                             continue;
