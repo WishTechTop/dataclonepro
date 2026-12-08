@@ -97,6 +97,13 @@ if(APPLE)
         set(OPENSSL_USE_STATIC_LIBS TRUE CACHE BOOL "Use static OpenSSL libs" FORCE)
     endif()
 endif()
+
+# Windows：优先使用仓库自带的 OpenSSL（third_party/openssl，x64 导入库）。
+# 用户通过 OPENSSL_ROOT_DIR 指定了其他路径，或仓库中没有自带文件时，查找系统安装
+if(WIN32 AND NOT OPENSSL_ROOT_DIR
+   AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/openssl/include/openssl/opensslv.h")
+    set(OPENSSL_ROOT_DIR "${CMAKE_SOURCE_DIR}/third_party/openssl")
+endif()
 find_package(OpenSSL REQUIRED)
 
 # xxHash 配置

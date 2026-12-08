@@ -23,6 +23,9 @@ _deps/
 Debug/
 Release/
 x64/
+# 仓库自带的 OpenSSL 导入库目录名也是 x64
+!third_party/openssl/lib/VC/x64/
+!third_party/openssl/**/*.lib
 *.dir/
 *_autogen/
 scripts/build/
@@ -93,6 +96,8 @@ Testing/
 *.lib
 *.pdb
 *.ilk
+# 仓库自带的 OpenSSL 导入库
+!third_party/openssl/**/*.lib
 
 # ===== 安装包与部署产物 =====
 /package/

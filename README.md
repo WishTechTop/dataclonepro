@@ -16,7 +16,7 @@
 
 - Qt 6.5+
 - CMake 3.16+
-- OpenSSL
+- OpenSSL（Windows 版已附带在 third_party/openssl，无需另行安装）
 - C++17 编译器
 
 ## 构建说明 / Build Instructions
