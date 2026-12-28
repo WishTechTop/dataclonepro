@@ -760,7 +760,7 @@ void DiskSpeedTestDialog::setupUI()
     
     
     QWidget* centerWidget = new QWidget(this);
-    centerWidget->setFixedWidth(180);
+    centerWidget->setFixedWidth(220);
     centerWidget->setAttribute(Qt::WA_TranslucentBackground);
     centerWidget->setStyleSheet("background: transparent;");
     QVBoxLayout* centerLayout = new QVBoxLayout(centerWidget);
@@ -812,10 +812,11 @@ void DiskSpeedTestDialog::setupUI()
     centerLayout->addStretch();
     
     
-    m_driveLabel = new QLabel(this);
+    m_driveLabel = new QLabel(centerWidget);
+    m_driveLabel->setObjectName(QStringLiteral("diskSpeedDriveLabel"));
     m_driveLabel->setAlignment(Qt::AlignCenter);
     m_driveLabel->setWordWrap(false);
-    m_driveLabel->setFixedHeight(60);
+    m_driveLabel->setFixedHeight(88);
     m_driveLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_driveLabel->setStyleSheet("color: #888888; font-size: 13px;");
     centerLayout->addWidget(m_driveLabel);
@@ -871,73 +872,157 @@ void DiskSpeedTestDialog::updateStartButton()
 void DiskSpeedTestDialog::updateDriveLabelText(const QString& text)
 {
     m_driveLabelFullText = text;
-
-    const int maxLines = 3;
-
-    int availWidth = m_driveLabel->width();
-    if (availWidth < 50) {
-        QWidget* parent = m_driveLabel->parentWidget();
-        if (parent)
-            availWidth = parent->width();
-    }
-    if (availWidth < 50)
-        availWidth = 180;
-    
-    availWidth -= 16;
-
-    QFontMetrics fm(m_driveLabel->font());
-
-    QStringList resultLines;
+    if (!m_driveLabel)
+        return;
 
     
-    QStringList sourceLines = text.split(QLatin1Char('\n'));
+    m_driveLabel->ensurePolished();
+    const QFontMetrics fm(m_driveLabel->font());
+    constexpr int kMaxLines = 4;
 
-    for (const QString& line : sourceLines) {
-        if (resultLines.size() >= maxLines)
-            break;
+    
+    int containerWidth = m_driveLabel->parentWidget() ? m_driveLabel->parentWidget()->width() : 0;
+    if (containerWidth < 80)
+        containerWidth = 220;
+    const int availWidth = qMax(60, containerWidth - 8);
+    m_driveLabel->setFixedHeight(qBound(60, kMaxLines * fm.lineSpacing() + 4, 110));
 
-        if (fm.horizontalAdvance(line) <= availWidth) {
-            resultLines << line;
+    
+    auto fitPrefixLength = [&](const QString& s) -> int {
+        int lo = 1, hi = s.size(), best = 1;
+        while (lo <= hi) {
+            const int mid = (lo + hi) / 2;
+            if (fm.horizontalAdvance(s.left(mid)) <= availWidth) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        const int searchFrom = qMax(1, best / 2);
+        for (int i = best; i >= searchFrom; --i) {
+            const QChar ch = s.at(i - 1);
+            if (ch == QLatin1Char('\\') || ch == QLatin1Char('/') || ch == QLatin1Char('_'))
+                return i;
+        }
+        return best;
+    };
+
+    QStringList wrapped;
+    const QStringList sourceLines = text.split(QLatin1Char('\n'));
+    int lastSourceLineWrapCount = 1;
+    for (const QString& rawLine : sourceLines) {
+        const QString trimmed = rawLine.trimmed();
+        const int sourceStartWrapped = wrapped.size();
+        if (trimmed.isEmpty()) {
+            wrapped.append(QString());
             continue;
         }
 
         
-        QStringList words = line.split(QLatin1Char(' '));
-        QString currentLine;
+        const QStringList rawTokens = trimmed.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        QStringList tokens;
+        for (int i = 0; i < rawTokens.size(); ++i) {
+            QString tok = rawTokens.at(i);
+            int mergeGuard = 0;
+            while (tok.startsWith(QLatin1Char('(')) && !tok.endsWith(QLatin1Char(')'))
+                   && tok.size() <= 5 && i + 1 < rawTokens.size()
+                   && rawTokens.at(i + 1).size() <= 10 && mergeGuard < 3) {
+                tok += QLatin1Char(' ') + rawTokens.at(++i);
+                ++mergeGuard;
+            }
+            tokens.append(tok);
+        }
 
-        for (const QString& word : words) {
-            if (currentLine.isEmpty()) {
-                currentLine = word;
-            } else {
-                QString candidate = currentLine + QLatin1Char(' ') + word;
-                if (fm.horizontalAdvance(candidate) <= availWidth) {
-                    currentLine = candidate;
-                } else {
-                    
-                    resultLines << currentLine;
-                    currentLine = word;
-                    if (resultLines.size() >= maxLines)
-                        break;
+        QString currentLine;
+        for (QString tok : tokens) {
+            while (!tok.isEmpty() && fm.horizontalAdvance(tok) > availWidth) {
+                
+                const QString prefixSpace = currentLine.isEmpty() ? QString() : (currentLine + QLatin1Char(' '));
+                const int availForChunk = availWidth - fm.horizontalAdvance(prefixSpace);
+                if (!currentLine.isEmpty() && availForChunk > 0) {
+                    int best = 0, lo = 1, hi = tok.size();
+                    while (lo <= hi) {
+                        const int mid = (lo + hi) / 2;
+                        if (fm.horizontalAdvance(tok.left(mid)) <= availForChunk) {
+                            best = mid;
+                            lo = mid + 1;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    if (best >= 12) {
+                        const int searchFrom = qMax(1, best / 2);
+                        for (int i = best; i >= searchFrom; --i) {
+                            const QChar ch = tok.at(i - 1);
+                            if (ch == QLatin1Char('\\') || ch == QLatin1Char('/') || ch == QLatin1Char('_')) {
+                                best = i;
+                                break;
+                            }
+                        }
+                        wrapped.append(prefixSpace + tok.left(best));
+                        tok = tok.mid(best).trimmed();
+                        currentLine.clear();
+                        continue;
+                    }
                 }
+                if (!currentLine.isEmpty()) {
+                    wrapped.append(currentLine);
+                    currentLine.clear();
+                }
+                const int cut = fitPrefixLength(tok);
+                wrapped.append(tok.left(cut));
+                tok = tok.mid(cut).trimmed();
+            }
+            if (tok.isEmpty())
+                continue;
+
+            const QString candidate = currentLine.isEmpty() ? tok : (currentLine + QLatin1Char(' ') + tok);
+            if (fm.horizontalAdvance(candidate) <= availWidth) {
+                currentLine = candidate;
+            } else {
+                if (!currentLine.isEmpty())
+                    wrapped.append(currentLine);
+                currentLine = tok;
             }
         }
-        if (!currentLine.isEmpty() && resultLines.size() < maxLines)
-            resultLines << currentLine;
+        if (!currentLine.isEmpty())
+            wrapped.append(currentLine);
+        lastSourceLineWrapCount = wrapped.size() - sourceStartWrapped;
     }
 
-    
-    if (resultLines.size() > maxLines) {
-        while (resultLines.size() > maxLines)
-            resultLines.removeLast();
+    QStringList resultLines;
+    if (wrapped.size() <= kMaxLines) {
+        resultLines = wrapped;
+    } else {
+        
+        int tailCount = 2;
+        if (lastSourceLineWrapCount == 1)
+            tailCount = 1;
+        else if (lastSourceLineWrapCount >= 2 && lastSourceLineWrapCount <= kMaxLines - 1)
+            tailCount = lastSourceLineWrapCount;
+
+        const int headBudget = kMaxLines - tailCount;
+        if (headBudget <= 1) {
+            resultLines.append(wrapped.first());
+        } else {
+            for (int i = 0; i < headBudget - 1; ++i)
+                resultLines.append(wrapped.at(i));
+            resultLines.append(QStringLiteral("..."));
+        }
+        for (int i = wrapped.size() - tailCount; i < wrapped.size(); ++i)
+            resultLines.append(wrapped.at(i));
     }
 
-    
-    for (int i = 0; i < resultLines.size(); ++i) {
-        if (fm.horizontalAdvance(resultLines[i]) > availWidth)
-            resultLines[i] = fm.elidedText(resultLines[i], Qt::ElideMiddle, availWidth);
-    }
+    if (resultLines.isEmpty())
+        resultLines.append(QString());
 
     
+    for (QString& line : resultLines) {
+        if (fm.horizontalAdvance(line) > availWidth)
+            line = fm.elidedText(line, Qt::ElideRight, availWidth);
+    }
+
     m_driveLabel->setWordWrap(false);
     m_driveLabel->setText(resultLines.join(QLatin1Char('\n')));
 }

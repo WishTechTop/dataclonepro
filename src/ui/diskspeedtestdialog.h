@@ -101,6 +101,7 @@ private slots:
     void onError(const QString& error);
     void onPaused();
     void onResumed();
+    void updateDriveLabelText(const QString& text);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -110,7 +111,6 @@ protected:
 private:
     void setupUI();
     void updateStartButton();
-    void updateDriveLabelText(const QString& text);
     
     SpeedGauge* m_writeGauge;
     SpeedGauge* m_readGauge;
