@@ -51,6 +51,24 @@ cmake -B build
 cmake --build build --config Release
 ```
 
+## 测试与 CI / Testing & CI
+
+Windows 自动化测试入口（需要 Qt 6.10.1 msvc2022_64、Visual Studio 18 2026 与支持 `--output-junit` 的 CMake/CTest）：
+
+```powershell
+# 构建 + 全量 CTest + JUnit + 对账自测 + CI 汇总
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci.ps1
+
+# 仅构建并运行 CTest（默认输出 artifacts\ctest-Debug.xml）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run_all_tests.ps1
+
+# 独立数据对账脚本自测 / 实际对账
+python scripts\verify_data_reconcile.py self-test
+python scripts\verify_data_reconcile.py verify --source <源目录> --dest <目标目录>
+```
+
+脚本参数、JUnit 位置、GitHub Actions 自托管 Runner 接入和独立数据对账说明见 [自动化测试与 CI 使用说明](docs/DataClonePro_自动化测试与CI使用说明_20261229.md)。`stress_tests.ps1`、`volume_sim.ps1` 已参数化并支持 `-ListOnly` / 可选 JUnit；默认 CI 不运行耗时的长稳/容量压测。
+
 ## 打包发布 / Packaging
 
 ### Windows

@@ -450,9 +450,9 @@ Test finished.</source>
         <location filename="../core/diskspeedtester.cpp" line="309"/>
         <location filename="../core/diskspeedtester.cpp" line="320"/>
         <source>Cannot write to directory: %1
-Try selecting a subfolder or a different drive.</source>
+Try selecting a different directory.</source>
         <translation>无法写入目录: %1
-请尝试选择子文件夹或其他驱动器。</translation>
+请尝试其它目录。</translation>
     </message>
     <message>
         <location filename="../core/diskspeedtester.cpp" line="378"/>

@@ -306,7 +306,7 @@ void DiskSpeedWorker::doTest(const QString& directoryPath, qint64 testSizeMB)
             const QString fallbackDir = QDir(directoryPath).filePath(
                 ".speedtest_temp_" + QUuid::createUuid().toString(QUuid::WithoutBraces));
             if (!QDir().mkdir(fallbackDir)) {
-                emit errorOccurred(tr("Cannot write to directory: %1\nTry selecting a subfolder or a different drive.").arg(directoryPath));
+                emit errorOccurred(tr("Cannot write to directory: %1\nTry selecting a different directory.").arg(directoryPath));
                 emit finished();
                 return;
             }
@@ -317,7 +317,7 @@ void DiskSpeedWorker::doTest(const QString& directoryPath, qint64 testSizeMB)
             QFile probe2(probeFile2);
             if (!probe2.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
                 QDir().rmdir(createdFallbackDir);
-                emit errorOccurred(tr("Cannot write to directory: %1\nTry selecting a subfolder or a different drive.").arg(directoryPath));
+                emit errorOccurred(tr("Cannot write to directory: %1\nTry selecting a different directory.").arg(directoryPath));
                 emit finished();
                 return;
             }
