@@ -165,6 +165,9 @@ private:
 
     
     std::atomic<bool> m_closeEventWaiting{false};
+    
+    
+    std::atomic<bool> m_sessionEnding{false};
 
     
     std::atomic<bool> m_shutdownStarted{false};
@@ -175,6 +178,7 @@ private:
     struct StoppedTaskInfo {
         QString taskId;
         Task::Status originalStatus;
+        QString drive;   
     };
     QList<StoppedTaskInfo> m_stoppedTasksForQueryRemove;
 

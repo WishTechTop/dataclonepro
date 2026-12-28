@@ -206,8 +206,9 @@ namespace {
 		int pos = 0;
 
 		for (int i = 0; i < name.length(); ++i) {
-			QChar ch = name.at(i);
-			if (ch.unicode() >= 0x4E00 && ch.unicode() <= 0x9FFF) {
+			const QChar ch = name.at(i);
+		const bool isSurrogatePair = ch.isHighSurrogate() && (i + 1 < name.length()) && name.at(i + 1).isLowSurrogate();
+			if (isSurrogatePair || (ch.unicode() >= 0x4E00 && ch.unicode() <= 0x9FFF)) {
 				charCount += 2;
 			}
 			else {
@@ -217,7 +218,8 @@ namespace {
 			if (charCount > 40) {
 				return name.left(pos) + "...";
 			}
-			pos = i + 1;
+			pos = i + (isSurrogatePair ? 2 : 1);
+		if (isSurrogatePair) ++i;
 		}
 
 		return name;
@@ -258,6 +260,7 @@ StatisticsQueryDialog::StatisticsQueryDialog(TaskRepository* repository,
 	
 	m_cancelOperation = std::make_shared<std::atomic<bool>>(false);
 	m_fileSearchCancelled = std::make_shared<std::atomic<bool>>(false);
+	m_asyncState = std::make_shared<AsyncState>();
 
 	setAutoFillBackground(true);
 	QPalette pal = palette();
@@ -310,14 +313,16 @@ StatisticsQueryDialog::StatisticsQueryDialog(TaskRepository* repository,
 
 StatisticsQueryDialog::~StatisticsQueryDialog()
 {
-	m_shuttingDown.store(true, std::memory_order_release);
+	m_asyncState->shuttingDown.store(true, std::memory_order_release);
 	m_cancelOperation->store(true, std::memory_order_release);
 	m_fileSearchCancelled->store(true, std::memory_order_release);
 
 	
-	QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 100);
-	QThreadPool::globalInstance()->waitForDone(2000);
-	QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 100);
+	
+	m_operationPool.waitForDone();
+	m_taskFuture.waitForFinished();
+	m_fileFuture.waitForFinished();
+	m_reportFuture.waitForFinished();
 
 	closeFilePagingConnections();
 }
@@ -1212,9 +1217,7 @@ void StatisticsQueryDialog::setupStatisticsTab()
 
 	m_previewPaginationBar = new PaginationBar(m_previewPaginationWidget);
 	m_previewPaginationBar->setGoToPageCallback([this](int page) {
-		if (page >= 0 && page < m_previewFileTotalPages) {
-			m_previewFilePage = page;
-			refreshPreview();
+		if (refreshPreview(page)) {
 			updatePreviewPaginationWidget();
 		}
 	});
@@ -1283,80 +1286,56 @@ void StatisticsQueryDialog::setupStatisticsTab()
 
 void StatisticsQueryDialog::onSearchTasks()
 {
-	if (!m_repository || m_taskSearching) {
-		return;
-	}
+	if (!m_repository || m_taskSearching) return;
 	clearRowSelection();
 
 	m_taskSearching = true;
 	m_taskSearchBtn->setEnabled(false);
 	setElidedLabelText(m_taskResultLabel, tr("Searching..."));
 
-	TaskQueryParams params = buildTaskQueryParams();
-	int pageSize = m_taskPageSize;
-
+	const TaskQueryParams params = buildTaskQueryParams();
+	const int pageSize = m_taskPageSize;
+	const quint64 sessionId = m_sessionId;
+	const quint64 operationId = ++m_taskOperationId;
+	auto state = m_asyncState;
 	QPointer<StatisticsQueryDialog> self = this;
-	(void)QtConcurrent::run([self, params, pageSize]() {
+	m_taskFuture = QtConcurrent::run(&m_operationPool, [self, state, sessionId, operationId, params, pageSize]() {
 		ShardManager::ThreadDbScope dbScope;
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) {
-			if (self) {
-				self->scheduleResetBusyState();
-				QMetaObject::invokeMethod(self, [self]() {
-					if (self) {
-						self->m_taskSearching = false;
-						self->m_taskSearchBtn->setEnabled(true);
-					}
-				});
-			}
-			return;
-		}
-		if (ShardManager::instance().isShardBeingDeleted()) {
-			QMetaObject::invokeMethod(self, [self]() {
-				if (self) {
-					self->m_taskSearching = false;
-					self->m_taskSearchBtn->setEnabled(true);
-				}
-			});
-			return;
-		}
+		if (state->shuttingDown.load(std::memory_order_acquire)
+			|| state->sessionId.load(std::memory_order_acquire) != sessionId) return;
 
-		TaskRepository threadRepo;
 		int totalCount = 0;
-		QList<TaskRecord> results = threadRepo.getTasksPagedEfficient(1, pageSize, params, totalCount);
-
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) {
-			
-			
-			
-			if (self) {
-				QMetaObject::invokeMethod(self, [self]() {
-					if (!self) return;
-					self->m_taskSearching = false;
-					if (self->m_taskSearchBtn) self->m_taskSearchBtn->setEnabled(true);
-				});
-			}
-			return;
+		bool queryOk = false;
+		QList<TaskRecord> results;
+		if (!ShardManager::instance().isShardBeingDeleted()) {
+			TaskRepository threadRepo;
+			results = threadRepo.getTasksPagedEfficient(1, pageSize, params, totalCount, &queryOk);
 		}
-		QMetaObject::invokeMethod(self, [self, results, totalCount]() {
-			if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-			self->m_taskSearching = false;
-			self->m_taskSearchBtn->setEnabled(true);
+
+		QMetaObject::invokeMethod(self, [self, sessionId, operationId, results, totalCount, queryOk]() {
+			if (!self || !self->isOperationCurrent(OperationKind::Task, sessionId, operationId)) return;
+			self->resetOperationBusyState(OperationKind::Task);
+
+			
+			if (!queryOk) {
+				self->setElidedLabelText(self->m_taskResultLabel,
+					StatisticsQueryDialog::tr("Search incomplete; previous results kept. Please retry."));
+				return;
+			}
 
 			self->m_taskResults = results;
 			self->m_taskTotalCount = totalCount;
-			
-			
 			self->m_taskCountDirty = false;
-			self->setElidedLabelText(self->m_taskResultLabel, StatisticsQueryDialog::tr("Found %1 task(s)").arg(fmtNum(self->m_taskTotalCount)));
+			self->setElidedLabelText(self->m_taskResultLabel,
+				StatisticsQueryDialog::tr("Found %1 task(s)").arg(fmtNum(self->m_taskTotalCount)));
 
 			self->m_taskTotalPages = (self->m_taskTotalCount + self->m_taskPageSize - 1) / self->m_taskPageSize;
 			if (self->m_taskTotalPages < 1) self->m_taskTotalPages = 1;
 			self->m_taskCurrentPage = 0;
-
 			self->showTaskPage(0);
 			self->updateTaskPaginationWidget();
-			});
-		});
+		}, Qt::QueuedConnection);
+	});
 }
 
 TaskQueryParams StatisticsQueryDialog::buildTaskQueryParams() const
@@ -1378,127 +1357,124 @@ TaskQueryParams StatisticsQueryDialog::buildTaskQueryParams() const
 
 void StatisticsQueryDialog::onSearchFiles()
 {
-	if (!m_repository || m_fileSearching) {
-		return;
-	}
+	if (!m_repository || m_fileSearching) return;
 	clearRowSelection();
 
 	m_fileSearching = true;
-	m_fileSearchCancelled->store(false, std::memory_order_release);
+	m_fileSearchCancelled = std::make_shared<std::atomic<bool>>(false);
 	m_fileSearchBtn->setText(tr("Stop"));
 	m_fileSearchBtn->setEnabled(true);
 	m_fileClearBtn->setEnabled(false);
 	setElidedLabelText(m_fileResultLabel, tr("Searching..."));
 	m_fileSearchProgressBar->setValue(0);
 	m_fileSearchProgressBar->setVisible(true);
-
-	
 	closeFilePagingConnections();
 
-	
 	m_fileFilterSelectedFormats = getSelectedFileFormats();
 	m_fileFilterHasOther = m_fileFilterSelectedFormats.contains("other");
 	m_fileFilterSelectedFormats.removeAll("other");
 
-	
-	m_taskFilesTaskId.clear();
-	m_taskFilesAllRecords.clear();
-
 	FileQueryParams params = buildFileQueryParams();
 	params.page = 1;
-	params.pageSize = MAX_FILE_SEARCH_RESULTS;  
+	params.pageSize = MAX_FILE_SEARCH_RESULTS;
 
-
-	QPointer<StatisticsQueryDialog> self = this;
+	const quint64 sessionId = m_sessionId;
+	const quint64 operationId = ++m_fileOperationId;
+	auto state = m_asyncState;
 	auto cancelFlag = m_fileSearchCancelled;
-	(void)QtConcurrent::run([self, params, cancelFlag]() {
+	QPointer<StatisticsQueryDialog> self = this;
+	m_fileFuture = QtConcurrent::run(&m_operationPool,
+		[self, state, sessionId, operationId, params, cancelFlag]() {
 		ShardManager::ThreadDbScope dbScope;
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-		if (ShardManager::instance().isShardBeingDeleted()) { self->scheduleResetBusyState(); return; }
-		QList<QSqlDatabase> threadDbs = ShardManager::instance().getThreadLocalDatabases();
+		if (state->shuttingDown.load(std::memory_order_acquire)
+			|| state->sessionId.load(std::memory_order_acquire) != sessionId) return;
 
-		TaskRepository threadRepo;
+		QList<QSqlDatabase> threadDbs;
+		bool queryOk = !ShardManager::instance().isShardBeingDeleted();
+		if (queryOk) threadDbs = ShardManager::instance().getThreadLocalDatabases();
+		queryOk = queryOk && !threadDbs.isEmpty();
+		for (const QSqlDatabase& db : threadDbs) {
+			if (!db.isValid() || !db.isOpen()) queryOk = false;
+		}
+
 		int totalCount = 0;
 		QList<int> shardCounts;
-
-		auto progressCb = [self](int step, int total) {
-			if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-			int permille = (total > 0) ? (int)((double)step * 1000 / total) : 0;
-			QMetaObject::invokeMethod(self, [self, permille]() {
-				if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-				if (self->m_fileSearching && self->m_fileSearchProgressBar) {
-					int cur = self->m_fileSearchProgressBar->value();
-					if (permille > cur) {
-						
-						if (self->m_fileSearchAnim) {
-							self->m_fileSearchAnim->stop();
-							self->m_fileSearchAnim = nullptr;
-						}
-						auto* anim = new QPropertyAnimation(self->m_fileSearchProgressBar, "value");
-						anim->setDuration(300);
-						anim->setStartValue(cur);
-						anim->setEndValue(permille);
-						anim->setEasingCurve(QEasingCurve::OutCubic);
-						self->m_fileSearchAnim = anim;
-						QObject::connect(anim, &QObject::destroyed, self, [self, anim](QObject*) {
-							if (self->m_fileSearchAnim == anim) self->m_fileSearchAnim = nullptr;
-						});
-						anim->start(QAbstractAnimation::DeleteWhenStopped);
-					}
+		QList<FileQueryResult> results;
+		auto progressCb = [self, state, sessionId, operationId](int step, int total) {
+			if (state->shuttingDown.load(std::memory_order_acquire)
+				|| state->sessionId.load(std::memory_order_acquire) != sessionId) return;
+			const int permille = (total > 0) ? static_cast<int>(static_cast<double>(step) * 1000 / total) : 0;
+			QMetaObject::invokeMethod(self, [self, sessionId, operationId, permille]() {
+				if (!self || !self->isOperationCurrent(OperationKind::File, sessionId, operationId)) return;
+				if (!self->m_fileSearchProgressBar) return;
+				const int cur = self->m_fileSearchProgressBar->value();
+				if (permille <= cur) return;
+				if (self->m_fileSearchAnim) {
+					self->m_fileSearchAnim->stop();
+					self->m_fileSearchAnim = nullptr;
 				}
+				auto* anim = new QPropertyAnimation(self->m_fileSearchProgressBar, "value");
+				anim->setDuration(300);
+				anim->setStartValue(cur);
+				anim->setEndValue(permille);
+				anim->setEasingCurve(QEasingCurve::OutCubic);
+				self->m_fileSearchAnim = anim;
+				QObject::connect(anim, &QObject::destroyed, self, [self, anim](QObject*) {
+					if (self && self->m_fileSearchAnim == anim) self->m_fileSearchAnim = nullptr;
+				});
+				anim->start(QAbstractAnimation::DeleteWhenStopped);
 			}, Qt::QueuedConnection);
 		};
 
-		QList<FileQueryResult> results = threadRepo.searchFilesPaged(
-			params, totalCount, threadDbs, &shardCounts, progressCb, cancelFlag.get());
-		threadDbs.clear(); 
+		if (queryOk) {
+			TaskRepository threadRepo;
+			
+			results = threadRepo.searchFilesPaged(
+				params, totalCount, threadDbs, &shardCounts, progressCb, cancelFlag.get());
+			queryOk = queryOk && totalCount >= 0;
+		}
+		threadDbs.clear();
+		const bool wasCancelled = cancelFlag->load(std::memory_order_acquire);
 
-
-		bool wasCancelled = cancelFlag->load();
-
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-		QMetaObject::invokeMethod(self, [self, results, totalCount, shardCounts, wasCancelled]() {
-			if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-			self->m_fileSearching = false;
-			self->m_fileSearchBtn->setText(StatisticsQueryDialog::tr("Search"));
-			self->m_fileSearchBtn->setEnabled(true);
-			self->m_fileClearBtn->setEnabled(true);
-			self->m_fileSearchProgressBar->setVisible(false);
-
+		QMetaObject::invokeMethod(self,
+			[self, sessionId, operationId, results, totalCount, shardCounts, wasCancelled, queryOk]() {
+			if (!self || !self->isOperationCurrent(OperationKind::File, sessionId, operationId)) return;
+			self->resetOperationBusyState(OperationKind::File);
 			if (wasCancelled) {
 				self->setElidedLabelText(self->m_fileResultLabel, StatisticsQueryDialog::tr("Search cancelled"));
 				return;
 			}
+			if (!queryOk) {
+				self->setElidedLabelText(self->m_fileResultLabel,
+					StatisticsQueryDialog::tr("Search failed; previous results kept. Please retry."));
+				return;
+			}
 
+			self->m_taskFilesTaskId.clear();
+			self->m_taskFilesAllRecords.clear();
 			self->m_fileAllResults = results;
 			self->m_fileTotalCount = qMin(totalCount, MAX_FILE_SEARCH_RESULTS);
 			self->m_fileShardCounts = shardCounts;
 
 			if (totalCount > MAX_FILE_SEARCH_RESULTS) {
-				
-				
-				
 				QString foundText = StatisticsQueryDialog::tr("Found %1 file(s);").arg(fmtNum(totalCount));
 				QString limitText = StatisticsQueryDialog::tr(" *showing first 30,000 results.");
 				self->m_fileResultLabel->setText(QString("%1<span style=\"color: #e8a855;\">%2</span>")
 					.arg(foundText.toHtmlEscaped(), limitText.toHtmlEscaped()));
 				self->m_fileResultLabel->setToolTip(foundText + limitText);
 			} else {
-				self->setElidedLabelText(self->m_fileResultLabel, StatisticsQueryDialog::tr("Found %1 file(s)").arg(fmtNum(self->m_fileTotalCount)));
+				self->setElidedLabelText(self->m_fileResultLabel,
+					StatisticsQueryDialog::tr("Found %1 file(s)").arg(fmtNum(self->m_fileTotalCount)));
 			}
 
 			self->m_fileTotalPages = (self->m_fileTotalCount + self->m_filePageSize - 1) / self->m_filePageSize;
 			if (self->m_fileTotalPages < 1) self->m_fileTotalPages = 1;
 			self->m_fileCurrentPage = 0;
-
-			int start = 0;
-			int end = qMin(self->m_filePageSize, self->m_fileAllResults.size());
-			self->m_fileResults = self->m_fileAllResults.mid(start, end - start);
-
+			self->m_fileResults = self->m_fileAllResults.mid(0, qMin(self->m_filePageSize, self->m_fileAllResults.size()));
 			self->showFilePage(0);
 			self->updateFilePaginationWidget();
-			});
-		});
+		}, Qt::QueuedConnection);
+	});
 }
 
 FileQueryParams StatisticsQueryDialog::buildFileQueryParams() const
@@ -1603,7 +1579,9 @@ void StatisticsQueryDialog::onExportReport()
 	m_reportInProgress = true;
 	m_globalProgressBar->setVisible(true);
 	m_progressStartTime.start();
-	m_cancelOperation->store(false, std::memory_order_release);
+	m_cancelOperation = std::make_shared<std::atomic<bool>>(false);
+	const quint64 sessionId = m_sessionId;
+	const quint64 operationId = ++m_reportOperationId;
 
 	QStringList mhlTaskIds = selectedTaskIds;
 	if (exportMhl) {
@@ -1613,6 +1591,7 @@ void StatisticsQueryDialog::onExportReport()
 			QTableWidgetItem* item = m_taskSelectionTable->item(row, 0);
 			if (!item) continue;
 			auto algo = static_cast<ChecksumAlgorithm>(item->data(Qt::UserRole + 2).toInt());
+
 			if (algo == ChecksumAlgorithm::MD5 || algo == ChecksumAlgorithm::XXH64 ||
 				algo == ChecksumAlgorithm::XXH3 || algo == ChecksumAlgorithm::XXH128) {
 				supportedTaskIds.append(item->data(Qt::UserRole).toString());
@@ -1644,7 +1623,7 @@ void StatisticsQueryDialog::onExportReport()
 		}
 	}
 
-	auto progressCb = createProgressCallback();
+	auto progressCb = createProgressCallback(sessionId, operationId);
 
 	
 	
@@ -1666,10 +1645,21 @@ void StatisticsQueryDialog::onExportReport()
 
 	QPointer<StatisticsQueryDialog> self = this;
 	auto cancelFlag = m_cancelOperation;
-	(void)QtConcurrent::run([self, selectedTaskIds, mhlTaskIds, exportHtml, exportMhl, exportDir, timestamp, htmlProgressCb, mhlProgressCb, cancelFlag]() {
+	auto state = m_asyncState;
+	m_reportFuture = QtConcurrent::run(&m_operationPool,
+		[self, state, sessionId, operationId, selectedTaskIds, mhlTaskIds, exportHtml, exportMhl,
+		 exportDir, timestamp, htmlProgressCb, mhlProgressCb, cancelFlag]() {
 		ShardManager::ThreadDbScope dbScope;
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-		if (ShardManager::instance().isShardBeingDeleted()) { self->scheduleResetBusyState(); return; }
+		if (state->shuttingDown.load(std::memory_order_acquire)
+			|| state->sessionId.load(std::memory_order_acquire) != sessionId) return;
+		if (ShardManager::instance().isShardBeingDeleted()) {
+			QMetaObject::invokeMethod(self, [self, sessionId, operationId]() {
+				if (self && self->isOperationCurrent(OperationKind::Report, sessionId, operationId)) {
+					self->resetOperationBusyState(OperationKind::Report);
+				}
+			}, Qt::QueuedConnection);
+			return;
+		}
 	  try {
 		QList<QSqlDatabase> threadDbs = ShardManager::instance().getThreadLocalDatabases();
 		TaskRepository threadRepo;
@@ -1680,17 +1670,19 @@ void StatisticsQueryDialog::onExportReport()
 		QStringList htmlSplitFiles;
 		bool mhlSuccess = false;
 		int mhlFileCount = 0;
+		int mhlSkippedCount = 0;
+		bool mhlNoWritableRecords = false;
 		bool cancelled = false;
 
 		if (exportHtml) {
 			QString htmlPath = exportDir + "/" + QString("statistics_report_%1.html").arg(timestamp);
 			htmlTotalFiles = threadStats.getTotalFileCount(selectedTaskIds, threadDbs);
 
-			if (cancelFlag->load(std::memory_order_relaxed) || self->m_shuttingDown.load(std::memory_order_acquire)) {
+			if (cancelFlag->load(std::memory_order_relaxed) || state->shuttingDown.load(std::memory_order_acquire)) {
 				cancelled = true;
 			}
 
-			if (!cancelled) {
+			if (!cancelled && htmlTotalFiles >= 0) {
 				if (htmlTotalFiles > 10000) {
 					htmlSplitFiles = threadStats.exportSummaryReportSplit(htmlPath, selectedTaskIds, threadDbs, 10000,
 					                                                      htmlProgressCb, cancelFlag.get());
@@ -1701,7 +1693,7 @@ void StatisticsQueryDialog::onExportReport()
 				}
 			}
 
-			if (cancelFlag->load(std::memory_order_relaxed) || self->m_shuttingDown.load(std::memory_order_acquire)) {
+			if (cancelFlag->load(std::memory_order_relaxed) || state->shuttingDown.load(std::memory_order_acquire)) {
 				cancelled = true;
 			}
 		}
@@ -1714,7 +1706,7 @@ void StatisticsQueryDialog::onExportReport()
 			constexpr int MHL_PHASE_COLLECT = 500;
 			constexpr int MHL_PHASE_XML     = 200;
 
-			if (cancelFlag->load(std::memory_order_relaxed) || self->m_shuttingDown.load(std::memory_order_acquire)) {
+			if (cancelFlag->load(std::memory_order_relaxed) || state->shuttingDown.load(std::memory_order_acquire)) {
 				cancelled = true;
 			}
 
@@ -1723,24 +1715,48 @@ void StatisticsQueryDialog::onExportReport()
 
 				QList<FileRecord> allFiles;
 				int totalTasks = mhlTaskIds.size();
+				bool mhlReadFailed = false;
 
 				for (int t = 0; t < totalTasks; ++t) {
-					if (cancelFlag->load(std::memory_order_relaxed) || self->m_shuttingDown.load(std::memory_order_acquire)) {
+					if (cancelFlag->load(std::memory_order_relaxed) || state->shuttingDown.load(std::memory_order_acquire)) {
 						cancelled = true;
 						break;
 					}
 
-					QList<FileRecord> files = threadRepo.getPrimaryFileRecords(mhlTaskIds[t]);
-					allFiles.append(files);
+					constexpr int PAGE_SIZE = 5000;
+					int offset = 0;
+					while (true) {
+						if (cancelFlag->load(std::memory_order_relaxed) || state->shuttingDown.load(std::memory_order_acquire)) {
+							cancelled = true;
+							break;
+						}
+
+						bool pageOk = false;
+						QList<FileRecord> files = threadRepo.getPrimaryFileRecordsPaginated(
+							mhlTaskIds[t], offset, PAGE_SIZE, 0, &pageOk);
+						if (!pageOk) {
+							mhlReadFailed = true;
+							break;
+						}
+						if (files.isEmpty()) break;
+
+						allFiles.append(files);
+						offset += files.size();
+						if (files.size() < PAGE_SIZE) break;
+					}
+					if (cancelled || mhlReadFailed) break;
 
 					int subProgress = MHL_PHASE_QUERY + ((t + 1) * MHL_PHASE_COLLECT) / totalTasks;
 					mhlProgressCb(subProgress, QString());
 				}
 
-				if (!cancelled) {
+				if (!cancelled && !mhlReadFailed) {
 					mhlProgressCb(MHL_PHASE_QUERY + MHL_PHASE_COLLECT, QString());
 
-					if (!allFiles.isEmpty()) {
+					if (allFiles.isEmpty()) {
+						
+						mhlNoWritableRecords = true;
+					} else {
 						QFile file(mhlPath);
 						if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
 							QXmlStreamWriter xml(&file);
@@ -1769,15 +1785,33 @@ void StatisticsQueryDialog::onExportReport()
 							xml.writeStartElement("hashes");
 							int totalFiles = allFiles.size();
 							int filesWritten = 0;
+							int hashesWritten = 0;
 							int lastReportedProgress = MHL_PHASE_QUERY + MHL_PHASE_COLLECT;
 
 							for (const FileRecord& fr : allFiles) {
-								if (cancelFlag->load(std::memory_order_relaxed) || self->m_shuttingDown.load(std::memory_order_acquire)) {
+								if (cancelFlag->load(std::memory_order_relaxed) || state->shuttingDown.load(std::memory_order_acquire)) {
 									cancelled = true;
 									break;
 								}
 
 								if (fr.checksum.isEmpty()) {
+									++mhlSkippedCount;
+									++filesWritten;
+									continue;
+								}
+
+								QString hashType;
+								switch (fr.checksumType) {
+									case ChecksumAlgorithm::MD5:    hashType = "md5"; break;
+									case ChecksumAlgorithm::XXH64: hashType = "xxh64"; break;
+									case ChecksumAlgorithm::XXH3:   hashType = "xxh3"; break;
+									case ChecksumAlgorithm::XXH128: hashType = "xxh128"; break;
+									default: break;
+								}
+
+								
+								if (hashType.isEmpty()) {
+									++mhlSkippedCount;
 									++filesWritten;
 									continue;
 								}
@@ -1793,20 +1827,6 @@ void StatisticsQueryDialog::onExportReport()
 								xml.writeCharacters(QString(fr.filePath).replace('\\', '/'));
 								xml.writeEndElement();
 
-								QString hashType;
-								switch (fr.checksumType) {
-									case ChecksumAlgorithm::MD5:    hashType = "md5"; break;
-									case ChecksumAlgorithm::XXH64: hashType = "xxh64"; break;
-									case ChecksumAlgorithm::XXH3:   hashType = "xxh3"; break;
-									case ChecksumAlgorithm::XXH128: hashType = "xxh128"; break;
-									default: break;
-								}
-
-								if (hashType.isEmpty()) {
-									++filesWritten;
-									continue;
-								}
-
 								xml.writeStartElement(hashType);
 								xml.writeAttribute("action", "verified");
 								if (fr.checksumDate.isValid()) {
@@ -1818,6 +1838,7 @@ void StatisticsQueryDialog::onExportReport()
 
 								xml.writeEndElement();
 
+								++hashesWritten;
 								++filesWritten;
 
 								int reportInterval = qMax(1, qMin(100, totalFiles / 100));
@@ -1848,8 +1869,14 @@ void StatisticsQueryDialog::onExportReport()
 								}
 								QFile::remove(mhlPath);
 							} else {
-								mhlSuccess = true;
-								mhlFileCount = allFiles.size();
+								if (hashesWritten == 0) {
+									
+									mhlNoWritableRecords = true;
+									QFile::remove(mhlPath);
+								} else {
+									mhlSuccess = true;
+								}
+								mhlFileCount = hashesWritten;
 							}
 						}
 					}
@@ -1859,15 +1886,11 @@ void StatisticsQueryDialog::onExportReport()
 			if (!cancelled) mhlProgressCb(1000, QString());
 		}
 
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-		QMetaObject::invokeMethod(self, [self, htmlSuccess, mhlSuccess, exportHtml, exportMhl, htmlTotalFiles, htmlSplitFiles, mhlFileCount, cancelled]() {
-			if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-			self->m_reportExporting = false;
-			self->m_generateReportBtn->setEnabled(true);
-			self->updateExportButtonState();
-			self->m_reportInProgress = false;
-			self->m_globalProgressBar->setVisible(false);
-			self->m_globalProgressBar->setMaximum(1000);
+		QMetaObject::invokeMethod(self,
+			[self, sessionId, operationId, htmlSuccess, mhlSuccess, exportHtml, exportMhl,
+			 htmlTotalFiles, htmlSplitFiles, mhlFileCount, mhlSkippedCount, mhlNoWritableRecords, cancelled]() {
+			if (!self || !self->isOperationCurrent(OperationKind::Report, sessionId, operationId)) return;
+			self->resetOperationBusyState(OperationKind::Report);
 
 			if (self->m_cancelOperation->load(std::memory_order_relaxed) || cancelled) {
 				return;
@@ -1879,6 +1902,8 @@ void StatisticsQueryDialog::onExportReport()
 					msg = StatisticsQueryDialog::tr("HTML report and MHL file exported successfully.");
 				} else if (htmlSuccess && !mhlSuccess) {
 					msg = StatisticsQueryDialog::tr("HTML report exported successfully, but MHL export failed.");
+					if (mhlNoWritableRecords) msg += "\n" + StatisticsQueryDialog::tr("No file records with a checksum supported by ASC MHL were found "
+						"for the selected task(s); the MHL file was not created.");
 				} else if (!htmlSuccess && mhlSuccess) {
 					msg = StatisticsQueryDialog::tr("MHL file exported successfully (%1 files), but HTML report export failed.").arg(mhlFileCount);
 				} else {
@@ -1897,9 +1922,19 @@ void StatisticsQueryDialog::onExportReport()
 			} else if (exportMhl) {
 				if (mhlSuccess) {
 					msg = StatisticsQueryDialog::tr("MHL file exported successfully (%1 files).").arg(mhlFileCount);
+				} else if (mhlNoWritableRecords) {
+					msg = StatisticsQueryDialog::tr("No file records with a checksum supported by ASC MHL were found "
+						"for the selected task(s); the MHL file was not created.");
 				} else {
 					msg = StatisticsQueryDialog::tr("Failed to export MHL file.");
 				}
+			}
+
+			if (mhlSuccess && mhlSkippedCount > 0) {
+				
+				msg += "\n" + StatisticsQueryDialog::tr(
+					"%1 record(s) were skipped: no checksum, or a checksum algorithm not supported by ASC MHL.")
+					.arg(mhlSkippedCount);
 			}
 
 			if (!msg.isEmpty()) {
@@ -1912,15 +1947,9 @@ void StatisticsQueryDialog::onExportReport()
 		});
 
 	  } catch (...) {
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-		QMetaObject::invokeMethod(self, [self]() {
-			if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-			self->m_reportExporting = false;
-			self->m_generateReportBtn->setEnabled(true);
-			self->updateExportButtonState();
-			self->m_reportInProgress = false;
-			self->m_globalProgressBar->setVisible(false);
-			self->m_globalProgressBar->setMaximum(1000);
+		QMetaObject::invokeMethod(self, [self, sessionId, operationId]() {
+			if (!self || !self->isOperationCurrent(OperationKind::Report, sessionId, operationId)) return;
+			self->resetOperationBusyState(OperationKind::Report);
 			QMessageBox::critical(self, StatisticsQueryDialog::tr("Export Report"),
 				StatisticsQueryDialog::tr("Failed to export report."));
 		});
@@ -2011,7 +2040,29 @@ void StatisticsQueryDialog::onTaskSelectionChanged()
 		m_selectionLabel->setText(tr("Selected %1 task(s), %2 files").arg(selectedCount).arg(fmtNum(totalFileCount)));
 	}
 
-	m_generateReportBtn->setEnabled(selectedCount > 0);
+	
+	
+	
+	{
+		QSet<QString> currentIds;
+		for (int row : selectedRows) {
+			QTableWidgetItem* item = m_taskSelectionTable->item(row, 0);
+			if (item) currentIds.insert(item->data(Qt::UserRole).toString());
+		}
+		const QSet<QString> previewIds(m_previewSelectedTaskIds.begin(), m_previewSelectedTaskIds.end());
+		if (!previewIds.isEmpty() && currentIds != previewIds) {
+			++m_reportOperationId;
+			if (m_reportGenerating && !m_reportExporting) {
+				m_cancelOperation->store(true, std::memory_order_release);
+				rollbackPreviewPage();
+				resetOperationBusyState(OperationKind::Report);
+			}
+			m_previewSelectedTaskIds.clear();
+		}
+	}
+
+	
+	m_generateReportBtn->setEnabled(selectedCount > 0 && !m_reportGenerating && !m_reportExporting);
 
 	
 	
@@ -2021,7 +2072,8 @@ void StatisticsQueryDialog::onTaskSelectionChanged()
 		QTableWidgetItem* item = m_taskSelectionTable->item(row, 0);
 		if (!item) continue;
 		auto algo = static_cast<ChecksumAlgorithm>(item->data(Qt::UserRole + 2).toInt());
-		if (algo == ChecksumAlgorithm::MD5 || algo == ChecksumAlgorithm::XXH64 ||
+
+			if (algo == ChecksumAlgorithm::MD5 || algo == ChecksumAlgorithm::XXH64 ||
 			algo == ChecksumAlgorithm::XXH3 || algo == ChecksumAlgorithm::XXH128) {
 			hasMhlCompatibleTask = true;
 			break;
@@ -2132,6 +2184,9 @@ void StatisticsQueryDialog::onTaskSelectionChanged()
 
 void StatisticsQueryDialog::onClearTaskFilters()
 {
+	
+	++m_taskOperationId;
+	resetOperationBusyState(OperationKind::Task);
 	clearRowSelection();
 	m_taskNameEdit->clear();
 	m_taskStatusCombo->setCurrentIndex(0);
@@ -2144,6 +2199,12 @@ void StatisticsQueryDialog::onClearTaskFilters()
 	m_taskDateRange->setEndDate(QDate::currentDate());
 	m_taskResultTable->setRowCount(0);
 	setElidedLabelText(m_taskResultLabel, tr("Search results will appear below"));
+	m_taskResults.clear();
+	m_taskCurrentPage = 0;
+	m_taskTotalPages = 1;
+	m_taskTotalCount = 0;
+	m_taskCountDirty = false;
+	m_taskPaginationBar->resetDisabled();
 
 	
 	setDefaultTaskTableColumnWidths();
@@ -2171,6 +2232,11 @@ void StatisticsQueryDialog::onClearFileFilters()
 	
 	m_taskFilesTaskId.clear();
 	m_taskFilesAllRecords.clear();
+
+	
+	
+	++m_fileOperationId;
+	m_fileSearching = false;
 
 	
 	m_fileShardCounts.clear();
@@ -2205,10 +2271,8 @@ void StatisticsQueryDialog::onTaskDoubleClicked(int row, int column)
 	QDateTime taskCreatedAt = taskRecord.createdAt;
 
 	m_fileSearching = true;
-	m_taskFilesTaskId = taskId;
-	m_taskFilesTaskName = taskName;
-	m_taskFilesTaskCreatedAt = taskCreatedAt;
-	m_taskFilesAllRecords.clear();
+	const quint64 sessionId = m_sessionId;
+	const quint64 operationId = ++m_fileOperationId;
 
 	
 	m_fileNameEdit->clear();
@@ -2226,20 +2290,25 @@ void StatisticsQueryDialog::onTaskDoubleClicked(int row, int column)
 	
 	m_tabWidget->setCurrentIndex(1);
 	setElidedLabelText(m_fileResultLabel, tr("Loading files for task: %1...").arg(taskName));
-	m_fileResultTable->setRowCount(0);
 
 	
 	QString dbFilePath = m_repository->getDatabasePathForTask(taskId);
 	int pageSize = m_filePageSize;
 
+	auto state = m_asyncState;
 	QPointer<StatisticsQueryDialog> self = this;
-	(void)QtConcurrent::run([self, taskId, taskName, taskCreatedAt, dbFilePath, pageSize]() {
+	m_fileFuture = QtConcurrent::run(&m_operationPool,
+		[self, state, sessionId, operationId, taskId, taskName, taskCreatedAt, dbFilePath, pageSize]() {
 		ShardManager::ThreadDbScope dbScope;
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
+		if (state->shuttingDown.load(std::memory_order_acquire)
+			|| state->sessionId.load(std::memory_order_acquire) != sessionId) return;
 		int totalCount = 0;
+		bool queryOk = false;
+		bool countOk = false;
+		bool selectOk = false;
 		QList<FileRecord> fileRecords;
 
-		if (!dbFilePath.isEmpty()) {
+		if (!dbFilePath.isEmpty() && !ShardManager::instance().isShardBeingDeleted()) {
 			QString connName;
 			{
 				QSqlDatabase threadDb = ShardManager::instance().createTemporaryConnection(dbFilePath, "stats_dblclick");
@@ -2250,6 +2319,7 @@ void StatisticsQueryDialog::onTaskDoubleClicked(int row, int column)
 				cntQ.bindValue(":task_id", taskId);
 				if (cntQ.exec() && cntQ.next()) {
 					totalCount = cntQ.value(0).toInt();
+					countOk = true;
 				} else if (cntQ.lastError().isValid() && cntQ.lastError().type() != QSqlError::NoError) {
 					
 					qWarning() << "StatisticsQueryDialog: Failed to count file records for task"
@@ -2294,6 +2364,7 @@ void StatisticsQueryDialog::onTaskDoubleClicked(int row, int column)
 								fr.createdDate = QDateTime::fromString(createdDateStr, Qt::ISODate);
 							fileRecords.append(fr);
 						}
+						selectOk = query.lastError().type() == QSqlError::NoError;
 					} else {
 						
 						qWarning() << "StatisticsQueryDialog: Failed to query file records for task"
@@ -2306,10 +2377,16 @@ void StatisticsQueryDialog::onTaskDoubleClicked(int row, int column)
 			}
 		}
 
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-		QMetaObject::invokeMethod(self, [self, taskId, taskName, taskCreatedAt, fileRecords, totalCount]() {
-			if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-			self->m_fileSearching = false;
+		queryOk = countOk && selectOk;
+		QMetaObject::invokeMethod(self,
+			[self, sessionId, operationId, taskId, taskName, taskCreatedAt, fileRecords, totalCount, queryOk]() {
+			if (!self || !self->isOperationCurrent(OperationKind::File, sessionId, operationId)) return;
+			self->resetOperationBusyState(OperationKind::File);
+			if (!queryOk) {
+				self->setElidedLabelText(self->m_fileResultLabel,
+					StatisticsQueryDialog::tr("File query failed; previous results kept. Please retry."));
+				return;
+			}
 			self->m_fileResults.clear();
 			for (const FileRecord& fr : fileRecords) {
 				FileQueryResult fqr;
@@ -2324,6 +2401,8 @@ void StatisticsQueryDialog::onTaskDoubleClicked(int row, int column)
 			self->m_fileCurrentPage = 0;
 
 			self->m_taskFilesTaskId = taskId;
+			self->m_taskFilesTaskName = taskName;
+			self->m_taskFilesTaskCreatedAt = taskCreatedAt;
 			self->m_taskFilesAllRecords.clear();
 
 			QString fileResultText = StatisticsQueryDialog::tr("Found %1 files for task: %2").arg(fmtNum(self->m_fileTotalCount)).arg(taskName);
@@ -2339,6 +2418,16 @@ void StatisticsQueryDialog::onTaskDoubleClicked(int row, int column)
 			self->updateFilePaginationWidget();
 			});
 		});
+}
+
+QSet<QString> StatisticsQueryDialog::currentSelectionIdSet() const
+{
+	QSet<QString> ids;
+	for (QTableWidgetItem* item : m_taskSelectionTable->selectedItems()) {
+		QTableWidgetItem* idItem = m_taskSelectionTable->item(item->row(), 0);
+		if (idItem) ids.insert(idItem->data(Qt::UserRole).toString());
+	}
+	return ids;
 }
 
 void StatisticsQueryDialog::updateStatistics()
@@ -2379,41 +2468,79 @@ void StatisticsQueryDialog::updateStatistics()
 	m_globalProgressBar->setValue(0);
 	m_globalProgressBar->setFormat("0%");
 	m_progressStartTime.start();
-	m_cancelOperation->store(false, std::memory_order_release);
+	m_cancelOperation = std::make_shared<std::atomic<bool>>(false);
+	const quint64 sessionId = m_sessionId;
+	const quint64 operationId = ++m_reportOperationId;
 	m_reportInProgress = true;
 	m_globalProgressBar->setVisible(true);
 
 
 	int pageSize = m_previewFilePageSize;
 
-	auto progressCb = createProgressCallback();
+	auto progressCb = createProgressCallback(sessionId, operationId);
 
 	QPointer<StatisticsQueryDialog> self = this;
 	auto cancelFlag = m_cancelOperation;
-	(void)QtConcurrent::run([self, selectedTaskIds, pageSize, progressCb, cancelFlag]() {
+	auto state = m_asyncState;
+	m_reportFuture = QtConcurrent::run(&m_operationPool,
+		[self, state, sessionId, operationId, selectedTaskIds, pageSize, progressCb, cancelFlag]() {
 		ShardManager::ThreadDbScope dbScope;
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-		if (ShardManager::instance().isShardBeingDeleted()) { self->scheduleResetBusyState(); return; }
+		if (state->shuttingDown.load(std::memory_order_acquire)
+			|| state->sessionId.load(std::memory_order_acquire) != sessionId) return;
+		if (ShardManager::instance().isShardBeingDeleted()) {
+			QMetaObject::invokeMethod(self, [self, sessionId, operationId]() {
+				if (self && self->isOperationCurrent(OperationKind::Report, sessionId, operationId)) {
+					self->resetOperationBusyState(OperationKind::Report);
+				}
+			}, Qt::QueuedConnection);
+			return;
+		}
 		QList<QSqlDatabase> threadDbs = ShardManager::instance().getThreadLocalDatabases();
 
 		TaskRepository threadRepo;
 		StatisticsService threadStats(&threadRepo);
 
 		int totalFiles = threadStats.getTotalFileCount(selectedTaskIds, threadDbs);
-		QString html = threadStats.generatePreviewHTML(selectedTaskIds, 0, pageSize, threadDbs,
-		                                               progressCb, cancelFlag.get());
+		QString html;
+		if (totalFiles >= 0) {
+			html = threadStats.generatePreviewHTML(selectedTaskIds, 0, pageSize, threadDbs,
+			                                       progressCb, cancelFlag.get());
+		}
 		threadDbs.clear(); 
+		const bool wasCancelled = cancelFlag->load(std::memory_order_acquire);
 
 
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-		QMetaObject::invokeMethod(self, [self, html, totalFiles, pageSize]() {
-			if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-			self->m_reportGenerating = false;
-			self->m_generateReportBtn->setEnabled(true);
-			self->m_exportButton->setEnabled(true);
-			self->m_reportInProgress = false;
-			self->m_globalProgressBar->setVisible(false);
-			self->m_globalProgressBar->setMaximum(1000);
+		QMetaObject::invokeMethod(self, [self, sessionId, operationId, html, totalFiles, pageSize, wasCancelled, selectedTaskIds]() {
+			if (!self || !self->isOperationCurrent(OperationKind::Report, sessionId, operationId)) return;
+			self->resetOperationBusyState(OperationKind::Report);
+
+			
+			
+			if (self->currentSelectionIdSet() != QSet<QString>(selectedTaskIds.begin(), selectedTaskIds.end())) {
+				const bool selectionEmpty = self->currentSelectionIdSet().isEmpty();
+				self->m_previewSelectedTaskIds.clear();
+				self->m_previewPaginationBar->resetDisabled();
+				self->m_previewPaginationBar->setInfoText(QString());
+				self->m_previewPaginationBar->clearRightLabelText();
+				self->m_statisticsView->setHtml(selectionEmpty
+					? StatisticsQueryDialog::tr("<p>Please select at least one task to generate statistics.</p>")
+					: StatisticsQueryDialog::tr("<p style='color:#e8a855;'>Task selection changed. Click Generate Preview to refresh.</p>"));
+				return;
+			}
+
+			if (wasCancelled || totalFiles < 0 || html.isEmpty()) {
+				if (wasCancelled) {
+					self->m_statisticsView->setHtml(StatisticsQueryDialog::tr(
+						"<p style='color:#cccccc;'>Report preview cancelled.</p>"));
+				} else {
+					self->m_statisticsView->setHtml(StatisticsQueryDialog::tr(
+						"<p style='color:#ff6b6b;'>Failed to generate report preview: database query failed. Please retry.</p>"));
+				}
+				self->m_previewPaginationBar->resetDisabled();
+				self->m_previewPaginationBar->setInfoText(QString());
+				self->m_previewPaginationBar->clearRightLabelText();
+				return;
+			}
 
 			self->m_previewTotalFiles = totalFiles;
 			self->m_previewFileTotalPages = (self->m_previewTotalFiles + pageSize - 1) / pageSize;
@@ -2462,6 +2589,7 @@ void StatisticsQueryDialog::loadTasksToSelectionList()
 		noItem->setData(Qt::UserRole, task.id);
 		noItem->setData(Qt::UserRole + 1, task.totalFiles);
 		noItem->setData(Qt::UserRole + 2, static_cast<int>(task.checksumAlgorithm));
+
 		noItem->setTextAlignment(Qt::AlignCenter);
 		m_taskSelectionTable->setItem(i, 0, noItem);
 
@@ -2580,18 +2708,9 @@ void StatisticsQueryDialog::setDefaultSelectionTableColumnWidths()
 }
 
 
-void StatisticsQueryDialog::showEvent(QShowEvent* event)
+
+void StatisticsQueryDialog::reloadSelectionListKeepingSelection()
 {
-	m_shuttingDown.store(false, std::memory_order_release);
-	m_cancelOperation->store(false, std::memory_order_release);
-	m_fileSearchCancelled->store(false, std::memory_order_release);
-
-	setDarkWindowBackground(this);
-	QDialog::showEvent(event);
-
-	if (m_taskNameEdit) m_taskNameEdit->clearFocus();
-	if (m_fileNameEdit) m_fileNameEdit->clearFocus();
-
 	QStringList previouslySelectedTaskIds;
 	for (int i = 0; i < m_taskSelectionTable->rowCount(); ++i) {
 		if (m_taskSelectionTable->item(i, 0) && m_taskSelectionTable->item(i, 0)->isSelected()) {
@@ -2625,29 +2744,55 @@ void StatisticsQueryDialog::showEvent(QShowEvent* event)
 			totalFileCount += item ? item->data(Qt::UserRole + 1).toLongLong() : 0;
 		}
 		m_selectionLabel->setText(tr("Selected %1 task(s), %2 files").arg(selectedRows.size()).arg(fmtNum(totalFileCount)));
-		m_exportButton->setEnabled(selectedRows.size() > 0);
 	}
 	m_taskSelectionTable->blockSignals(false);
+	updateExportButtonState();
 
 	
 	
 	
-	if (!previouslySelectedTaskIds.isEmpty() && m_taskSelectionTable->selectedItems().isEmpty()) {
-		m_statisticsView->clear();
+	QStringList restoredSelectedIds;
+	for (int i = 0; i < m_taskSelectionTable->rowCount(); ++i) {
+		QTableWidgetItem* item = m_taskSelectionTable->item(i, 0);
+		if (item && item->isSelected()) restoredSelectedIds.append(item->data(Qt::UserRole).toString());
+	}
+	const QSet<QString> restoredSelection(restoredSelectedIds.begin(), restoredSelectedIds.end());
+	const QSet<QString> previousSelection(previouslySelectedTaskIds.begin(), previouslySelectedTaskIds.end());
+	if (!previouslySelectedTaskIds.isEmpty() && restoredSelection != previousSelection) {
+		m_statisticsView->setHtml(restoredSelection.isEmpty()
+			? tr("<p>Please select at least one task to generate statistics.</p>")
+			: tr("<p style='color:#e8a855;'>Task selection changed. Click Generate Preview to refresh.</p>"));
 		m_previewSelectedTaskIds.clear();
 		if (m_previewPaginationBar) {
 			m_previewPaginationBar->resetDisabled();
 			m_previewPaginationBar->setInfoText(QString());
 			m_previewPaginationBar->clearRightLabelText();
 		}
+		onTaskSelectionChanged();
 	}
+}
+
+void StatisticsQueryDialog::showEvent(QShowEvent* event)
+{
+	++m_sessionId;
+	m_asyncState->sessionId.store(m_sessionId, std::memory_order_release);
+	m_asyncState->shuttingDown.store(false, std::memory_order_release);
+	resetBusyState();
+
+	setDarkWindowBackground(this);
+	QDialog::showEvent(event);
+
+	if (m_taskNameEdit) m_taskNameEdit->clearFocus();
+	if (m_fileNameEdit) m_fileNameEdit->clearFocus();
+
+	reloadSelectionListKeepingSelection();
 
 	setDefaultTaskTableColumnWidths();
 	setDefaultFileTableColumnWidths();
 	setDefaultSelectionTableColumnWidths();
 	
 	
-	if (m_taskCountDirty && !m_taskResults.isEmpty() && !m_taskSearching) {
+	if (m_taskCountDirty && !m_taskSearching) {
 		onSearchTasks();
 	}
 	QTimer::singleShot(30, this, [this]() {
@@ -2666,10 +2811,9 @@ void StatisticsQueryDialog::resizeEvent(QResizeEvent* event)
 
 void StatisticsQueryDialog::closeEvent(QCloseEvent* event)
 {
-	m_shuttingDown.store(true, std::memory_order_release);
+	m_asyncState->shuttingDown.store(true, std::memory_order_release);
 	m_cancelOperation->store(true, std::memory_order_release);
 	m_fileSearchCancelled->store(true, std::memory_order_release);
-	
 	resetBusyState();
 	event->ignore();
 	hide();
@@ -2677,42 +2821,63 @@ void StatisticsQueryDialog::closeEvent(QCloseEvent* event)
 
 void StatisticsQueryDialog::shutdown()
 {
-	m_shuttingDown.store(true, std::memory_order_release);
+	m_asyncState->shuttingDown.store(true, std::memory_order_release);
 	m_cancelOperation->store(true, std::memory_order_release);
 	m_fileSearchCancelled->store(true, std::memory_order_release);
 	resetBusyState();
 }
 
-void StatisticsQueryDialog::resetBusyState()
+bool StatisticsQueryDialog::isOperationCurrent(OperationKind kind, quint64 sessionId, quint64 operationId) const
 {
-	
-	m_fileSearching = false;
-	m_reportGenerating = false;
-	m_reportExporting = false;
-	m_reportInProgress = false;
-
-	if (m_fileSearchBtn) {
-		m_fileSearchBtn->setText(tr("Search"));
-		m_fileSearchBtn->setEnabled(true);
+	if (m_asyncState->shuttingDown.load(std::memory_order_acquire)
+		|| m_asyncState->sessionId.load(std::memory_order_acquire) != sessionId
+		|| m_sessionId != sessionId) return false;
+	switch (kind) {
+	case OperationKind::Task: return m_taskOperationId == operationId;
+	case OperationKind::File: return m_fileOperationId == operationId;
+	case OperationKind::Report: return m_reportOperationId == operationId;
 	}
-	if (m_fileClearBtn) m_fileClearBtn->setEnabled(true);
-	
-	if (m_generateReportBtn) {
-		const bool hasSelection = m_taskSelectionTable && !m_taskSelectionTable->selectedItems().isEmpty();
-		m_generateReportBtn->setEnabled(hasSelection);
-	}
-	if (m_fileSearchProgressBar) m_fileSearchProgressBar->setVisible(false);
-	if (m_globalProgressBar) {
-		m_globalProgressBar->setVisible(false);
-		m_globalProgressBar->setMaximum(1000);
-	}
-	
-	updateExportButtonState();
+	return false;
 }
 
-void StatisticsQueryDialog::scheduleResetBusyState()
+void StatisticsQueryDialog::resetOperationBusyState(OperationKind kind)
 {
-	QMetaObject::invokeMethod(this, [this]() { resetBusyState(); }, Qt::QueuedConnection);
+	switch (kind) {
+	case OperationKind::Task:
+		m_taskSearching = false;
+		if (m_taskSearchBtn) m_taskSearchBtn->setEnabled(true);
+		break;
+	case OperationKind::File:
+		m_fileSearching = false;
+		if (m_fileSearchBtn) {
+			m_fileSearchBtn->setText(tr("Search"));
+			m_fileSearchBtn->setEnabled(true);
+		}
+		if (m_fileClearBtn) m_fileClearBtn->setEnabled(true);
+		if (m_fileSearchProgressBar) m_fileSearchProgressBar->setVisible(false);
+		break;
+	case OperationKind::Report:
+		m_reportGenerating = false;
+		m_reportExporting = false;
+		m_reportInProgress = false;
+		if (m_generateReportBtn) {
+			const bool hasSelection = m_taskSelectionTable && !m_taskSelectionTable->selectedItems().isEmpty();
+			m_generateReportBtn->setEnabled(hasSelection);
+		}
+		if (m_globalProgressBar) {
+			m_globalProgressBar->setVisible(false);
+			m_globalProgressBar->setMaximum(1000);
+		}
+		updateExportButtonState();
+		break;
+	}
+}
+
+void StatisticsQueryDialog::resetBusyState()
+{
+	resetOperationBusyState(OperationKind::Task);
+	resetOperationBusyState(OperationKind::File);
+	resetOperationBusyState(OperationKind::Report);
 }
 
 void StatisticsQueryDialog::invalidateCacheAndRefresh()
@@ -2728,6 +2893,11 @@ void StatisticsQueryDialog::invalidateCacheAndRefresh()
 	
 	
 	
+	
+	
+	if (!m_taskSearching) {
+		reloadSelectionListKeepingSelection();
+	}
 	if (isVisible()) {
 		onSearchTasks();
 	}
@@ -2901,37 +3071,63 @@ void StatisticsQueryDialog::updateFilePaginationWidget()
 	m_filePaginationBar->updateState(m_fileCurrentPage, m_fileTotalPages);
 }
 
-void StatisticsQueryDialog::refreshPreview()
+bool StatisticsQueryDialog::refreshPreview(int page)
 {
-	if (m_previewSelectedTaskIds.isEmpty() || !m_statsService) return;
-	if (m_reportGenerating || m_reportExporting) return;
+	if (m_previewSelectedTaskIds.isEmpty() || !m_statsService) return false;
+	if (m_reportGenerating || m_reportExporting) return false;
+	if (page < 0 || page >= m_previewFileTotalPages) return false;
 
 	m_reportGenerating = true;
-
-	QStringList taskIds = m_previewSelectedTaskIds;
-	int filePage = m_previewFilePage;
-	int pageSize = m_previewFilePageSize;
-
+	m_previewFilePage = page; 
+	const quint64 sessionId = m_sessionId;
+	const quint64 operationId = ++m_reportOperationId;
+	const QStringList taskIds = m_previewSelectedTaskIds;
+	const int pageSize = m_previewFilePageSize;
+	auto state = m_asyncState;
 	QPointer<StatisticsQueryDialog> self = this;
-	(void)QtConcurrent::run([self, taskIds, filePage, pageSize]() {
+	m_reportFuture = QtConcurrent::run(&m_operationPool,
+		[self, state, sessionId, operationId, taskIds, page, pageSize]() {
 		ShardManager::ThreadDbScope dbScope;
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-		if (ShardManager::instance().isShardBeingDeleted()) { self->scheduleResetBusyState(); return; }
+		if (state->shuttingDown.load(std::memory_order_acquire)
+			|| state->sessionId.load(std::memory_order_acquire) != sessionId) return;
+		if (ShardManager::instance().isShardBeingDeleted()) {
+			QMetaObject::invokeMethod(self, [self, sessionId, operationId]() {
+				if (self && self->isOperationCurrent(OperationKind::Report, sessionId, operationId)) {
+					self->resetOperationBusyState(OperationKind::Report);
+					self->rollbackPreviewPage();
+				}
+			}, Qt::QueuedConnection);
+			return;
+		}
 		QList<QSqlDatabase> threadDbs = ShardManager::instance().getThreadLocalDatabases();
-
 		TaskRepository threadRepo;
 		StatisticsService threadStats(&threadRepo);
-		QString html = threadStats.generatePreviewHTML(taskIds, filePage, pageSize, threadDbs);
-		threadDbs.clear(); 
+		const QString html = threadStats.generatePreviewHTML(taskIds, page, pageSize, threadDbs);
+		threadDbs.clear();
 
-
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-		QMetaObject::invokeMethod(self, [self, html]() {
-			if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-			self->m_reportGenerating = false;
+		QMetaObject::invokeMethod(self, [self, sessionId, operationId, html, page]() {
+			if (!self || !self->isOperationCurrent(OperationKind::Report, sessionId, operationId)) return;
+			self->resetOperationBusyState(OperationKind::Report);
+			if (html.isEmpty()) {
+				self->rollbackPreviewPage();
+				self->m_statisticsView->setHtml(StatisticsQueryDialog::tr(
+					"<p style='color:#ff6b6b;'>Failed to generate report preview: database query failed. Please retry.</p>"));
+				return;
+			}
+			self->m_previewDisplayedPage = page;
 			self->m_statisticsView->setHtml(html);
-		});
+		}, Qt::QueuedConnection);
 	});
+	return true;
+}
+
+
+
+void StatisticsQueryDialog::rollbackPreviewPage()
+{
+	m_previewFilePage = m_previewDisplayedPage;
+	m_previewPaginationBar->updateState(m_previewDisplayedPage, m_previewFileTotalPages);
+	updatePreviewPaginationWidget();
 }
 
 void StatisticsQueryDialog::updatePreviewPaginationWidget()
@@ -2995,71 +3191,53 @@ void StatisticsQueryDialog::loadTaskPageAsync(int page)
 	clearRowSelection();
 
 	m_taskSearching = true;
-	int dbPage = page + 1; 
-	int pageSize = m_taskPageSize;
+	m_taskSearchBtn->setEnabled(false);
+	const int dbPage = page + 1;
+	const int pageSize = m_taskPageSize;
 	TaskQueryParams params = buildTaskQueryParams();
-
-	
-	
-	
-	
 	params.cachedTotalCount = m_taskCountDirty ? -1 : m_taskTotalCount;
-	m_taskCountDirty = false;
 
-
+	const quint64 sessionId = m_sessionId;
+	const quint64 operationId = ++m_taskOperationId;
+	auto state = m_asyncState;
 	QPointer<StatisticsQueryDialog> self = this;
-	(void)QtConcurrent::run([self, page, dbPage, pageSize, params]() {
+	m_taskFuture = QtConcurrent::run(&m_operationPool,
+		[self, state, sessionId, operationId, page, dbPage, pageSize, params]() {
 		ShardManager::ThreadDbScope dbScope;
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) {
-			if (self) {
-				QMetaObject::invokeMethod(self, [self]() {
-					if (self) {
-						self->m_taskSearching = false;
-					}
-				});
-			}
-			return;
-		}
-		if (ShardManager::instance().isShardBeingDeleted()) {
-			QMetaObject::invokeMethod(self, [self]() {
-				if (self) {
-					self->m_taskSearching = false;
-				}
-			});
-			return;
-		}
+		if (state->shuttingDown.load(std::memory_order_acquire)
+			|| state->sessionId.load(std::memory_order_acquire) != sessionId) return;
 
-		TaskRepository threadRepo;
 		int totalCount = 0;
-		QList<TaskRecord> results = threadRepo.getTasksPagedEfficient(dbPage, pageSize, params, totalCount);
-
-
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) {
-			
-			if (self) {
-				QMetaObject::invokeMethod(self, [self]() {
-					if (!self) return;
-					self->m_taskSearching = false;
-				});
-			}
-			return;
+		bool queryOk = false;
+		QList<TaskRecord> results;
+		if (!ShardManager::instance().isShardBeingDeleted()) {
+			TaskRepository threadRepo;
+			results = threadRepo.getTasksPagedEfficient(dbPage, pageSize, params, totalCount, &queryOk);
 		}
-		QMetaObject::invokeMethod(self, [self, page, results, totalCount]() {
-			if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-			self->m_taskSearching = false;
+
+		QMetaObject::invokeMethod(self,
+			[self, sessionId, operationId, page, results, totalCount, queryOk]() {
+			if (!self || !self->isOperationCurrent(OperationKind::Task, sessionId, operationId)) return;
+			self->resetOperationBusyState(OperationKind::Task);
+			if (!queryOk) {
+				
+				self->setElidedLabelText(self->m_taskResultLabel,
+					StatisticsQueryDialog::tr("Search incomplete; previous results kept. Please retry."));
+				return;
+			}
+
 			self->m_taskResults = results;
 			self->m_taskTotalCount = totalCount;
 			self->m_taskTotalPages = (self->m_taskTotalCount + self->m_taskPageSize - 1) / self->m_taskPageSize;
 			if (self->m_taskTotalPages < 1) self->m_taskTotalPages = 1;
 			self->m_taskCurrentPage = page;
-			
-			
-			self->setElidedLabelText(self->m_taskResultLabel, StatisticsQueryDialog::tr("Found %1 task(s)").arg(fmtNum(self->m_taskTotalCount)));
-
+			self->m_taskCountDirty = false;
+			self->setElidedLabelText(self->m_taskResultLabel,
+				StatisticsQueryDialog::tr("Found %1 task(s)").arg(fmtNum(self->m_taskTotalCount)));
 			self->showTaskPage(0);
 			self->updateTaskPaginationWidget();
-			});
-		});
+		}, Qt::QueuedConnection);
+	});
 }
 
 void StatisticsQueryDialog::loadFilePageAsync(int page)
@@ -3071,6 +3249,8 @@ void StatisticsQueryDialog::loadFilePageAsync(int page)
 	
 	if (!m_taskFilesTaskId.isEmpty()) {
 		m_fileSearching = true;
+		const quint64 sessionId = m_sessionId;
+		const quint64 operationId = ++m_fileOperationId;
 		int offset = page * m_filePageSize;
 		int pageSize = m_filePageSize;
 		int totalCount = m_fileTotalCount;
@@ -3081,15 +3261,18 @@ void StatisticsQueryDialog::loadFilePageAsync(int page)
 		
 		QString dbFilePath = m_repository->getDatabasePathForTask(taskId);
 
+		auto state = m_asyncState;
 		QPointer<StatisticsQueryDialog> self = this;
-		(void)QtConcurrent::run([self, page, offset, pageSize, totalCount,
-			taskId, taskName, taskCreatedAt, dbFilePath]() {
+		m_fileFuture = QtConcurrent::run(&m_operationPool,
+			[self, state, sessionId, operationId, page, offset, pageSize, totalCount,
+			 taskId, taskName, taskCreatedAt, dbFilePath]() {
 				ShardManager::ThreadDbScope dbScope;
-				if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-				if (ShardManager::instance().isShardBeingDeleted()) { self->scheduleResetBusyState(); return; }
+				if (state->shuttingDown.load(std::memory_order_acquire)
+					|| state->sessionId.load(std::memory_order_acquire) != sessionId) return;
 				QList<FileRecord> fileRecords;
+				bool queryOk = false;
 
-				if (!dbFilePath.isEmpty()) {
+				if (!dbFilePath.isEmpty() && !ShardManager::instance().isShardBeingDeleted()) {
 					QString connName;
 					{
 						QSqlDatabase threadDb = ShardManager::instance().createTemporaryConnection(dbFilePath, "stats_filepage");
@@ -3160,6 +3343,7 @@ void StatisticsQueryDialog::loadFilePageAsync(int page)
 										fr.createdDate = QDateTime::fromString(createdDateStr, Qt::ISODate);
 									fileRecords.append(fr);
 								}
+								queryOk = query.lastError().type() == QSqlError::NoError;
 							} else {
 								
 								qWarning() << "StatisticsQueryDialog: Failed to query paginated file records for task"
@@ -3175,10 +3359,15 @@ void StatisticsQueryDialog::loadFilePageAsync(int page)
 					}
 				}
 
-				if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-				QMetaObject::invokeMethod(self, [self, page, fileRecords, taskName, taskCreatedAt]() {
-					if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
-					self->m_fileSearching = false;
+				QMetaObject::invokeMethod(self,
+					[self, sessionId, operationId, page, fileRecords, taskName, taskCreatedAt, queryOk]() {
+					if (!self || !self->isOperationCurrent(OperationKind::File, sessionId, operationId)) return;
+					self->resetOperationBusyState(OperationKind::File);
+					if (!queryOk) {
+						self->setElidedLabelText(self->m_fileResultLabel,
+							StatisticsQueryDialog::tr("File query failed; previous results kept. Please retry."));
+						return;
+					}
 					self->m_fileCurrentPage = page;
 
 					self->m_fileResults.clear();
@@ -3229,13 +3418,15 @@ void StatisticsQueryDialog::toggleFileFormatPopup()
 	m_fileFormatPopup->show();
 }
 
-ProgressCallback StatisticsQueryDialog::createProgressCallback()
+ProgressCallback StatisticsQueryDialog::createProgressCallback(quint64 sessionId, quint64 operationId)
 {
 	QPointer<StatisticsQueryDialog> self = this;
-	return [self](int permille, const QString& phaseText) {
-		if (!self) return;
-		QMetaObject::invokeMethod(self.data(), [self, permille, phaseText]() {
-			if (!self) return;
+	auto state = m_asyncState;
+	return [self, state, sessionId, operationId](int permille, const QString& phaseText) {
+		if (state->shuttingDown.load(std::memory_order_acquire)
+			|| state->sessionId.load(std::memory_order_acquire) != sessionId) return;
+		QMetaObject::invokeMethod(self, [self, sessionId, operationId, permille, phaseText]() {
+			if (!self || !self->isOperationCurrent(OperationKind::Report, sessionId, operationId)) return;
 			self->updateProgressDisplay(permille, phaseText);
 		}, Qt::QueuedConnection);
 	};

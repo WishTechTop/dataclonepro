@@ -462,6 +462,7 @@ private:
     
     QStringList m_executionQueue;
     bool m_batchExecutionActive = false;  
+    QString m_batchCurrentTaskId;         
 
     
     std::atomic<bool> m_shuttingDown{false};

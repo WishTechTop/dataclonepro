@@ -42,7 +42,8 @@ public:
 
       
     bool updateTaskStatus(const QString& taskId, Task::Status status,
-                          const QDateTime& startedAt = QDateTime());
+                          const QDateTime& startedAt = QDateTime(),
+                          bool allowFailedRestart = false);
 
     bool updateTaskNotification(const QString& taskId, bool enableNotification);
 
@@ -92,10 +93,11 @@ public:
     QList<FileRecord> getFileRecords(const QString& taskId, const QList<QSqlDatabase>& databases);
 
       
-    int getFileRecordCount(const QString& taskId);
+    int getFileRecordCount(const QString& taskId, bool* ok = nullptr);
 
       
-    QList<FileRecord> getFileRecordsPaginated(const QString& taskId, int offset, int limit);
+    QList<FileRecord> getFileRecordsPaginated(const QString& taskId, int offset, int limit,
+                                               bool* ok = nullptr);
 
       
     QList<FileRecord> getFileRecordsPaginatedByDest(const QString& taskId, const QString& destPathPrefix, int offset, int limit);
@@ -108,7 +110,8 @@ public:
 
       
     QList<FileRecord> getFileRecordsPaginatedBySubtask(const QString& taskId, const QString& subtaskId,
-                                                        int offset, int limit, int totalCount = 0);
+                                                        int offset, int limit, int totalCount = 0,
+                                                        bool* ok = nullptr);
 
       
     int getPrimaryFileRecordCount(const QString& taskId);
@@ -128,7 +131,7 @@ public:
                          double avgSpeedMbps = 0.0);
 
       
-    QMap<QString, SubTaskTimeRecord> getSubTaskTimeRecords(const QString& taskId);
+    QMap<QString, SubTaskTimeRecord> getSubTaskTimeRecords(const QString& taskId, bool* ok = nullptr);
 
       
     int saveSubTaskTimeBatch(const QString& taskId, const QMap<QString, SubTaskTimeRecord>& records);
@@ -140,15 +143,17 @@ public:
     QMap<QString, int> getFileFormatDistributionSQL(const QString& taskId);
 
       
-    QMap<QString, QMap<QString, int>> getFileFormatDistributionBatch(const QStringList& taskIds);
+    QMap<QString, QMap<QString, int>> getFileFormatDistributionBatch(const QStringList& taskIds,
+                                                                       bool* ok = nullptr);
 
     
 
       
-    QList<TaskRecord> getAllVisibleTasks();
+    QList<TaskRecord> getAllVisibleTasks(bool* ok = nullptr);
 
       
-    QList<TaskRecord> getAllVisibleTasksPaged(int page, int pageSize, int& totalCount);
+    QList<TaskRecord> getAllVisibleTasksPaged(int page, int pageSize, int& totalCount,
+                                               bool* queryOk = nullptr);
 
       
     QList<TaskRecord> getRecentVisibleTasks();
@@ -157,7 +162,7 @@ public:
     QList<TaskRecord> getRecentVisibleTasksWithArchivedCount(int* archivedCount);
 
       
-    QList<TaskRecord> getArchivedTasks();
+    QList<TaskRecord> getArchivedTasks(bool* ok = nullptr);
 
       
     int getArchivedTaskCount();
@@ -175,10 +180,10 @@ public:
     QList<TaskRecord> searchTasksByName(const QString& keyword);
 
       
-    TaskRecord getTaskById(const QString& taskId);
+    TaskRecord getTaskById(const QString& taskId, bool* ok = nullptr);
 
       
-    QList<TaskRecord> getTasksByIds(const QStringList& taskIds);
+    QList<TaskRecord> getTasksByIds(const QStringList& taskIds, bool* ok = nullptr);
 
       
     int countCompletedTasks(const QStringList& taskIds, bool archived);
@@ -200,9 +205,9 @@ public:
     QList<TaskRecord> getAllTasks();
 
       
-    QSet<QString> getAllTaskIds();
+    QSet<QString> getAllTaskIds(bool* ok = nullptr);
 
-    QHash<QString, bool> getAllTaskIdsWithArchiveStatus();
+    QHash<QString, bool> getAllTaskIdsWithArchiveStatus(bool* ok = nullptr);
 
     
 
@@ -217,11 +222,13 @@ public:
                                             std::atomic<bool>* cancelFlag = nullptr);
 
       
-    QList<TaskRecord> getTasksPagedEfficient(int page, int pageSize, const TaskQueryParams& params, int& totalCount);
+    QList<TaskRecord> getTasksPagedEfficient(int page, int pageSize, const TaskQueryParams& params, int& totalCount,
+                                             bool* queryOk = nullptr);
 
       
     QList<TaskRecord> getTasksPagedEfficient(int page, int pageSize, const TaskQueryParams& params,
-                                             int& totalCount, const QList<QSqlDatabase>& databases);
+                                             int& totalCount, const QList<QSqlDatabase>& databases,
+                                             bool* queryOk = nullptr);
 
       
     QString getDatabasePathForTask(const QString& taskId);
@@ -253,14 +260,16 @@ private:
     QList<TaskRecord> queryAcrossShards(
         const QString& sql,
         const QMap<QString, QVariant>& bindings,
-        const QList<QSqlDatabase>& databases
+        const QList<QSqlDatabase>& databases,
+        bool* ok = nullptr
     );
 
       
     int countAcrossShards(
         const QString& sql,
         const QMap<QString, QVariant>& bindings,
-        const QList<QSqlDatabase>& databases
+        const QList<QSqlDatabase>& databases,
+        bool* ok = nullptr
     );
 
       

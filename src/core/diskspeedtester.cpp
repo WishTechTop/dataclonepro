@@ -29,6 +29,7 @@
 #endif
 
 constexpr qint64 BLOCK_SIZE = 1024 * 1024; 
+constexpr qint64 SPEED_TEST_RESERVE_BYTES = 1024LL * BLOCK_SIZE; 
 constexpr int REST_INTERVAL_MS = 500;      
 constexpr int MAX_HISTORY_SIZE = 20;       
 
@@ -39,6 +40,7 @@ DiskSpeedTester::DiskSpeedTester(QObject *parent)
     , m_workerThread(nullptr)
     , m_worker(nullptr)
     , m_running(0)
+    , m_runId(0)
 {
 }
 
@@ -50,9 +52,13 @@ DiskSpeedTester::~DiskSpeedTester()
     if (m_workerThread) {
         m_workerThread->quit();
         if (!m_workerThread->wait(5000)) {
-            qCritical() << "DiskSpeedTester: Worker thread did not finish in 5s, forcing termination";
-            m_workerThread->terminate();
-            m_workerThread->wait(1000);
+            qCritical() << "DiskSpeedTester: Worker thread did not finish in 5s; detaching until natural completion";
+            QObject::disconnect(m_worker, nullptr, this, nullptr);
+            QObject::connect(m_workerThread, &QThread::finished, m_worker, &QObject::deleteLater);
+            QObject::connect(m_workerThread, &QThread::finished, m_workerThread, &QObject::deleteLater);
+            m_worker = nullptr;
+            m_workerThread = nullptr;
+            return;
         }
         delete m_worker;
         m_worker = nullptr;
@@ -94,7 +100,10 @@ void DiskSpeedTester::cancel()
 
 void DiskSpeedTester::startTest(const QString& directoryPath, qint64 testSizeMB)
 {
+    const quint64 runId = ++m_runId;
     if (m_worker) {
+        
+        QObject::disconnect(m_worker, nullptr, this, nullptr);
         m_worker->cancel();
         if (m_worker->isPaused()) {
             m_worker->resume();
@@ -104,9 +113,15 @@ void DiskSpeedTester::startTest(const QString& directoryPath, qint64 testSizeMB)
     if (m_workerThread && m_workerThread->isRunning()) {
         m_workerThread->quit();
         if (!m_workerThread->wait(5000)) {
-            qWarning() << "DiskSpeedTester: Old thread did not finish in 5s, forcing termination";
-            m_workerThread->terminate();
-            m_workerThread->wait(1000);
+            qWarning() << "DiskSpeedTester: Old thread did not finish in 5s; refusing to overlap speed tests";
+            QObject::disconnect(m_worker, nullptr, this, nullptr);
+            QObject::connect(m_workerThread, &QThread::finished, m_worker, &QObject::deleteLater);
+            QObject::connect(m_workerThread, &QThread::finished, m_workerThread, &QObject::deleteLater);
+            m_worker = nullptr;
+            m_workerThread = nullptr;
+            m_running.storeRelease(0);
+            emit errorOccurred(tr("The previous disk speed test did not stop in time. Please retry after it finishes."));
+            return;
         }
         delete m_worker;
         m_worker = nullptr;
@@ -119,7 +134,9 @@ void DiskSpeedTester::startTest(const QString& directoryPath, qint64 testSizeMB)
         m_worker = new DiskSpeedWorker();
         m_worker->moveToThread(m_workerThread);
         
-        connect(m_worker, &DiskSpeedWorker::finished, this, &DiskSpeedTester::onWorkerFinished);
+        connect(m_worker, &DiskSpeedWorker::finished, this, [this, runId]() {
+            onWorkerFinished(runId);
+        });
         connect(m_worker, &DiskSpeedWorker::testStarted, this, &DiskSpeedTester::testStarted);
         connect(m_worker, &DiskSpeedWorker::writeProgressUpdated, this, &DiskSpeedTester::writeProgressUpdated);
         connect(m_worker, &DiskSpeedWorker::readProgressUpdated, this, &DiskSpeedTester::readProgressUpdated);
@@ -136,13 +153,17 @@ void DiskSpeedTester::startTest(const QString& directoryPath, qint64 testSizeMB)
     if (!m_workerThread->isRunning()) {
         m_workerThread->start();
     }
+
     
+    
+    m_worker->resetCancelAndPauseFlags();
     m_running.storeRelease(1);
     emit startWorker(directoryPath, testSizeMB);
 }
 
-void DiskSpeedTester::onWorkerFinished()
+void DiskSpeedTester::onWorkerFinished(quint64 runId)
 {
+    if (runId != m_runId) return;
     m_running.storeRelease(0);
     emit testStopped();
 }
@@ -242,11 +263,24 @@ double DiskSpeedWorker::calculateAverage(const QVector<double>& values, int test
     return count > 0 ? sum / count : values.last();
 }
 
-void DiskSpeedWorker::doTest(const QString& directoryPath, qint64 testSizeMB)
+qint64 DiskSpeedWorker::calculateBoundedTestSize(qint64 requestedBytes, qint64 availableBytes)
+{
+    if (requestedBytes <= 0 || availableBytes < SPEED_TEST_RESERVE_BYTES + BLOCK_SIZE) {
+        return 0;
+    }
+    const qint64 usableBytes = availableBytes - SPEED_TEST_RESERVE_BYTES;
+    const qint64 maxTestSize = (usableBytes / BLOCK_SIZE) * BLOCK_SIZE;
+    return qMin(requestedBytes, maxTestSize);
+}
+
+void DiskSpeedWorker::resetCancelAndPauseFlags()
 {
     m_cancelled.storeRelease(0);
     m_paused.storeRelease(0);
-    
+}
+
+void DiskSpeedWorker::doTest(const QString& directoryPath, qint64 testSizeMB)
+{
     
     m_writeSpeedHistory.clear();
     m_readSpeedHistory.clear();
@@ -261,29 +295,28 @@ void DiskSpeedWorker::doTest(const QString& directoryPath, qint64 testSizeMB)
     
     
     QString testDir = directoryPath;
+    QString createdFallbackDir;
     {
-        QFileInfo dirInfo(directoryPath);
         
-        
-        const QString probeSuffix = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        QString probeFile = directoryPath + "/.speedtest_probe_" + probeSuffix + ".tmp";
+        const QString probeFile = directoryPath + "/.speedtest_probe_"
+            + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".tmp";
         QFile probe(probeFile);
-        if (!probe.open(QIODevice::WriteOnly)) {
+        if (!probe.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
             
-            
-            QString fallbackDir = directoryPath;
-            if (!fallbackDir.endsWith('/') && !fallbackDir.endsWith('\\'))
-                fallbackDir += '/';
-            fallbackDir += ".speedtest_temp";
-            QDir fallback(fallbackDir);
-            m_fallbackDirCreatedByUs = !fallback.exists();
-            if (m_fallbackDirCreatedByUs) {
-                fallback.mkpath(".");
+            const QString fallbackDir = QDir(directoryPath).filePath(
+                ".speedtest_temp_" + QUuid::createUuid().toString(QUuid::WithoutBraces));
+            if (!QDir().mkdir(fallbackDir)) {
+                emit errorOccurred(tr("Cannot write to directory: %1\nTry selecting a subfolder or a different drive.").arg(directoryPath));
+                emit finished();
+                return;
             }
-            
-            QString probeFile2 = fallbackDir + "/.speedtest_probe_" + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".tmp";
+            createdFallbackDir = fallbackDir;
+
+            const QString probeFile2 = fallbackDir + "/.speedtest_probe_"
+                + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".tmp";
             QFile probe2(probeFile2);
-            if (!probe2.open(QIODevice::WriteOnly)) {
+            if (!probe2.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+                QDir().rmdir(createdFallbackDir);
                 emit errorOccurred(tr("Cannot write to directory: %1\nTry selecting a subfolder or a different drive.").arg(directoryPath));
                 emit finished();
                 return;
@@ -311,13 +344,14 @@ void DiskSpeedWorker::doTest(const QString& directoryPath, qint64 testSizeMB)
         qint64 availableBytes = -1;
 #ifdef Q_OS_WIN
         {
-            QString drivePath = testDir.left(3);
-            if (drivePath.length() >= 2 && drivePath[1] == ':') {
-                ULARGE_INTEGER freeBytesAvailable;
-                if (GetDiskFreeSpaceExW(reinterpret_cast<LPCWSTR>(drivePath.utf16()),
-                    &freeBytesAvailable, NULL, NULL)) {
-                    availableBytes = static_cast<qint64>(freeBytesAvailable.QuadPart);
-                }
+            QString spaceQueryPath = QDir::toNativeSeparators(QDir::cleanPath(testDir));
+            if (!spaceQueryPath.endsWith(QLatin1Char('\\'))) {
+                spaceQueryPath.append(QLatin1Char('\\'));
+            }
+            ULARGE_INTEGER freeBytesAvailable;
+            if (GetDiskFreeSpaceExW(reinterpret_cast<LPCWSTR>(spaceQueryPath.utf16()),
+                &freeBytesAvailable, NULL, NULL)) {
+                availableBytes = static_cast<qint64>(freeBytesAvailable.QuadPart);
             }
         }
 #else
@@ -332,21 +366,25 @@ void DiskSpeedWorker::doTest(const QString& directoryPath, qint64 testSizeMB)
             }
         }
 #endif
-        if (availableBytes >= 0 && availableBytes < testSize) {
-            qint64 availableMB = availableBytes / (1024 * 1024);
-            if (availableMB < 1) {
-                emit errorOccurred(tr("Insufficient disk space: %1 MB available, need %2 MB")
-                    .arg(availableMB).arg(testSizeMB));
-                break;
-            }
-            testSize = availableMB * 1024 * 1024;
-            testSizeMB = availableMB;
+        if (availableBytes < 0) {
+            emit errorOccurred(tr("Cannot determine available disk space: %1").arg(testDir));
+            break;
         }
+
+        testSize = calculateBoundedTestSize(testSize, availableBytes);
+        if (testSize <= 0) {
+            const qint64 availableMB = availableBytes / BLOCK_SIZE;
+            const qint64 reserveMB = SPEED_TEST_RESERVE_BYTES / BLOCK_SIZE;
+            emit errorOccurred(tr("Insufficient disk space: %1 MB available, at least %2 MB must remain free")
+                .arg(availableMB).arg(reserveMB));
+            break;
+        }
+        testSizeMB = testSize / BLOCK_SIZE;
         
         testCount++;
         
-        QString timestamp = QString::number(QDateTime::currentMSecsSinceEpoch());
-        QString testFile = testDir + "/.speedtest_" + timestamp + ".tmp";
+        const QString testFile = testDir + "/.speedtest_"
+            + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".tmp";
         
         SpeedTestResult result;
         result.diskPath = directoryPath;
@@ -436,11 +474,8 @@ void DiskSpeedWorker::doTest(const QString& directoryPath, qint64 testSizeMB)
     
     
     
-    if (testDir != directoryPath && m_fallbackDirCreatedByUs) {
-        QDir tempDir(testDir);
-        if (tempDir.exists()) {
-            tempDir.removeRecursively();
-        }
+    if (!createdFallbackDir.isEmpty()) {
+        QDir().rmdir(createdFallbackDir);
     }
     
     emit finished();
@@ -476,7 +511,7 @@ double DiskSpeedWorker::measureWriteSpeed(const QString& testFile, qint64 size)
         GENERIC_WRITE,
         0,
         NULL,
-        CREATE_ALWAYS,
+        CREATE_NEW,
         FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN,
         NULL
     );
@@ -566,7 +601,7 @@ double DiskSpeedWorker::measureWriteSpeed(const QString& testFile, qint64 size)
     
     
     QFile file(testFile);
-    if (!file.open(QIODevice::WriteOnly)) {
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
         emit errorOccurred(tr("Cannot create test file"));
         return 0.0;
     }
@@ -729,8 +764,19 @@ double DiskSpeedWorker::measureReadSpeed(const QString& testFile, qint64 size)
         
         DWORD alignedToRead = ((toRead + 4095) / 4096) * 4096;
         
-        if (!ReadFile(hFile, alignedBuffer, alignedToRead, &bytesRead, NULL) || bytesRead == 0) {
-            break;
+        if (!ReadFile(hFile, alignedBuffer, alignedToRead, &bytesRead, NULL)) {
+            const DWORD readError = GetLastError();
+            emit errorOccurred(tr("Read error: %1").arg(readError));
+            _aligned_free(alignedBuffer);
+            CloseHandle(hFile);
+            return 0.0;
+        }
+        if (bytesRead == 0) {
+            emit errorOccurred(tr("Unexpected end of test file: read %1 of %2 bytes")
+                .arg(totalRead).arg(size));
+            _aligned_free(alignedBuffer);
+            CloseHandle(hFile);
+            return 0.0;
         }
         
         totalRead += qMin(static_cast<qint64>(bytesRead), size - totalRead);
@@ -802,9 +848,18 @@ double DiskSpeedWorker::measureReadSpeed(const QString& testFile, qint64 size)
             return 0.0;
         }
         
-        qint64 result = file.read(buffer.data(), BLOCK_SIZE);
-        if (result <= 0) {
-            break;
+        const qint64 toRead = qMin(BLOCK_SIZE, size - read);
+        qint64 result = file.read(buffer.data(), toRead);
+        if (result < 0) {
+            emit errorOccurred(tr("Read error: %1").arg(file.errorString()));
+            file.close();
+            return 0.0;
+        }
+        if (result == 0) {
+            emit errorOccurred(tr("Unexpected end of test file: read %1 of %2 bytes")
+                .arg(read).arg(size));
+            file.close();
+            return 0.0;
         }
         read += result;
         

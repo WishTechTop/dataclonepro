@@ -23,6 +23,7 @@ class LogViewDialog : public QDialog
 {
     Q_OBJECT
     friend class MainWindow;
+    friend class TestLogViewDialog;
 
 public:
     enum class LogType {
@@ -45,6 +46,7 @@ public:
     }
 
     explicit LogViewDialog(QWidget* parent = nullptr);
+    ~LogViewDialog() override;
 
     void addLogEntry(const QString& message, LogType type = LogType::Info);
 
@@ -73,7 +75,7 @@ private:
     void goToPage(int page);
     void refreshTableView();
     void saveLogToDb(const LogEntry& entry);
-    void flushPendingLogs();
+    bool flushPendingLogs();
     void loadLogsFromDb();
     
     bool clearLogsFromDb();

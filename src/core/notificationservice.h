@@ -43,11 +43,19 @@ private slots:
     void onSmtpTimeout();
 
 private:
+    friend class TestNotificationService;
     void sendSmtpCommand(const QString& command);
     void processSmtpResponse();
     void processNextEmail();
     void failCurrentEmail(const QString& errorMsg);
+    
+    void failCurrentEmailWithRetry(int code, const QString& errorMsg);
+    void completeAcceptedEmail(const char* reason);
     QString encodeBase64(const QString& text);
+    
+    void startSmtpAuth();
+    
+    bool emailEnabledNow() const;
     bool shouldIgnoreSslError(const QSslError& error) const;
     static QString sanitizeEmailAddress(const QString& addr);
     
@@ -68,6 +76,7 @@ private:
         WaitingForStartTls,
         WaitingForEhloAfterTls,
         WaitingForAuthLogin,
+        WaitingForAuthPlain,
         WaitingForUsername,
         WaitingForPassword,
         WaitingForMailFrom,

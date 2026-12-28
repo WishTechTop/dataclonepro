@@ -306,6 +306,20 @@ int main(int argc, char* argv[])
 
 	if (!g_lockFile->tryLock(100)) {
 		
+		const QLockFile::LockError lockError = g_lockFile->error();
+		const bool alreadyRunning = (lockError == QLockFile::LockFailedError || lockError == QLockFile::NoError);
+		g_lockFile.reset();
+
+		if (!alreadyRunning) {
+			
+			const QString errText = (lockError == QLockFile::PermissionError)
+				? QCoreApplication::translate("main", "Permission denied")
+				: QCoreApplication::translate("main", "Lock I/O error");
+			qWarning().noquote() << QStringLiteral("DataClonePro could not acquire its single-instance lock file (%1): %2")
+				.arg(lockFilePath, errText);
+			return 3;
+		}
+
 		
 		QString language = loadLanguageSetting();
 		loadTranslation(app, language);
@@ -321,9 +335,8 @@ int main(int argc, char* argv[])
 			"QPushButton:hover { background-color: #9575ff; }"
 			"QPushButton:pressed { background-color: #6a3de8; }"
 		);
+		QTimer::singleShot(2500, &msgBox, &QDialog::accept);
 		msgBox.exec();
-
-		g_lockFile.reset();
 		return 0;
 	}
 
@@ -353,9 +366,11 @@ int main(int argc, char* argv[])
 	auto mainWindow = std::make_unique<MainWindow>();
 
 	
-	mainWindow->initializeAll([&splash, &app](const QString& msg) {
+	mainWindow->initializeAll([&splash](const QString& msg) {
 		splash.showMessage(msg, Qt::AlignBottom | Qt::AlignHCenter, QColor("#7c4dff"));
-		app.processEvents();
+		
+		
+		splash.repaint();
 	});
 
 	
@@ -438,10 +453,7 @@ int main(int argc, char* argv[])
 	qInfo() << "main: app.exec() returned with result" << result;
 
 	
-	if (g_lockFile) {
-		g_lockFile->unlock();
-		g_lockFile.reset();
-	}
+	
 
 	
 	
@@ -457,30 +469,37 @@ int main(int argc, char* argv[])
 		sm.saveShardRegistryNow();
 	}
 
+	
+	
+	
+	if (!startupFatalError.isEmpty()) {
+		ShardManager::instance().preShutdown();
+		ShardManager::instance().shutdown();
+		DatabaseManager::instance().shutdown();
+	}
+
 	int activeCount = QThreadPool::globalInstance()->activeThreadCount();
 	if (activeCount > 0) {
-		qWarning() << "main: Active threads still running after app.exec() returned:" << activeCount;
-		QElapsedTimer timer;
-		timer.start();
-		while (QThreadPool::globalInstance()->activeThreadCount() > 0 && timer.elapsed() < 5000) {
+		qWarning() << "main: Waiting for active threads after app.exec() returned:" << activeCount;
+		while (QThreadPool::globalInstance()->activeThreadCount() > 0) {
 			QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 			QThread::msleep(50);
 		}
 	}
 
 	
-	
-	activeCount = QThreadPool::globalInstance()->activeThreadCount();
-	if (activeCount > 0) {
-		qCritical() << "main:" << activeCount << "lingering threads after 5s, forcing exit";
-		_exit(result);
-	}
 
 	
 	
 	qInfo() << "main: All threads exited, destructing MainWindow...";
 	mainWindow.reset();
 	qInfo() << "main: MainWindow destructed, returning" << result;
+
+	
+	if (g_lockFile) {
+		g_lockFile->unlock();
+		g_lockFile.reset();
+	}
 
 	return result;
 }

@@ -12,6 +12,7 @@
 #include <QList>
 #include <QMap>
 #include <QHash>
+#include <QSet>
 #include <QDateTime>
 #include <QMutex>
 #include <QWaitCondition>
@@ -102,6 +103,7 @@ struct ErrorInfo {
 class FileCopier : public QObject
 {
     Q_OBJECT
+    friend class TestFileCopier;
 
 public:
     explicit FileCopier(const CopyConfig& config, QObject *parent = nullptr);
@@ -112,6 +114,8 @@ public:
     void pause();
     void resume();
     void cancel();
+    
+    void markAbandoned() { m_abandoned.store(true, std::memory_order_release); }
     
     
     bool isPaused() const;
@@ -153,10 +157,22 @@ private:
     void scanSourceFiles();
     
     bool validateDestinationPaths();
+    
+    
+    
+    bool detectDestinationPathConflicts();
+    
+    
+    
+    QString diskSpaceError(const QList<FileInfo>& files) const;
 public:
     
     
     static bool pathOverlapsSource(const QString& sourcePath, const QString& path);
+    
+    static bool pathsResolveToSameLocation(const QString& pathA, const QString& pathB);
+    
+    static bool pathsAreNested(const QString& pathA, const QString& pathB);
 private:
     
     bool destResolvesIntoSource(const QString& destFile, QString& resolvedPath);
@@ -175,11 +191,15 @@ private:
     void emitTotalProgress();
     void emitSubTaskCompleted(int destIndex);
     
+    bool waitIfPaused();
+    
     
     static qint64 getOptimalBufferSize(qint64 fileSize);
     static bool shouldUseMmap(qint64 fileSize);
+    
     bool copyFileOptimized(int destIndex, const QString& src, const QString& dest,
-                          QString& srcChecksum);
+                           QString& srcChecksum, QString& writtenPath,
+                           ErrorInfo::Code* errorCode = nullptr, QString* errorDetail = nullptr);
     bool verifyFileOptimized(int destIndex, int fileIndex, const QString& dest, const QString& srcChecksum);
     QString calculateChecksumMmap(const QString& filePath);
     void updateFileProgress(int destIndex, const QString& srcPath,
@@ -200,6 +220,8 @@ private:
     
     QHash<QString, int> m_filePathToIndex;
     
+    QSet<QString> m_plannedDestPaths;
+    
     QMap<int, qint64> m_destCopiedBytes;
     
     QMap<int, qint64> m_destVerifiedBytes;
@@ -212,6 +234,7 @@ private:
     
     QAtomicInt m_paused;
     QAtomicInt m_cancelled;
+    std::atomic<bool> m_abandoned{false};
     
     
     QMutex m_pauseMutex;
@@ -251,6 +274,9 @@ private:
     
     
     QFuture<void> m_copyFuture;
+    
+    
+    std::atomic<bool> m_starting{false};
 
     QPointer<FileCopier> m_safeThis;
     

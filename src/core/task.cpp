@@ -14,12 +14,19 @@
 #include <QThread>
 #include <QDir>
 #include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
 #include <QtConcurrent>
 #include <QHash>
 #include <QSet>
 #include <QPointer>
 #include <QMessageBox>
 #include <QCoreApplication>
+#include <QTimer>
+#include <cmath>
+#include <limits>
+#include <QTimeZone>
+#include "utils/diskutils.h"
 
 Task::Task(const TaskConfig& config, QObject *parent)
     : QObject(parent)
@@ -93,7 +100,17 @@ void Task::releaseCopierSafely(int timeoutMs)
     qWarning() << "Task: copy thread still running after" << timeoutMs
                << "ms, keeping FileCopier alive to avoid use-after-free";
     FileCopier *orphan = m_copier.release();
+    
+    orphan->markAbandoned();
     orphan->setParent(nullptr);
+    m_retiredCopier = orphan;
+    auto* cleanupTimer = new QTimer(orphan);
+    QObject::connect(cleanupTimer, &QTimer::timeout, orphan, [orphan, cleanupTimer]() {
+        if (orphan->isRunning()) return;
+        cleanupTimer->stop();
+        orphan->deleteLater();
+    });
+    cleanupTimer->start(250);
 }
 
 void Task::start()
@@ -106,6 +123,36 @@ void Task::start()
         curStatus != Status::Scanning) {
         return;
     }
+
+    if (m_retiredCopier) {
+        if (m_retiredCopier->isRunning()) {
+            m_result.errorMessage = tr("The previous copy is still stopping. Please retry after it finishes.");
+            setStatus(Status::Failed);
+            qWarning() << "Task: Refusing to overlap a retired copy worker:" << m_id;
+            return;
+        }
+        m_retiredCopier.clear();
+    }
+
+    
+    
+    const bool hasPreviousRun = m_copier != nullptr ||
+        m_result.startTime.isValid() || m_result.endTime.isValid() ||
+        m_result.totalFiles != 0 || m_result.successFiles != 0 ||
+        m_result.failedFiles != 0 || m_result.skippedFiles != 0 ||
+        m_result.totalBytes != 0 || m_result.copiedBytes != 0 ||
+        m_result.avgSpeedMBps != 0.0 || !m_result.fileResults.isEmpty() ||
+        !m_result.errorMessage.isEmpty() || m_timeInfo.hasStarted() ||
+        m_timeInfo.hasEnded() || m_timeInfo.estimatedEndTime.isValid() ||
+        !m_subTaskTimeInfo.isEmpty() || !m_historyFileRecords.isEmpty() ||
+        m_progress.load(std::memory_order_relaxed) != 0.0;
+    const bool needsRestartCleanup = hasPreviousRun ||
+        curStatus == Status::Failed || curStatus == Status::Waiting;
+
+    
+    ++m_copyGeneration;
+    m_stopRequested.store(false, std::memory_order_release);
+    m_completionEmitted = false;
 
     
     if (curStatus == Status::Scanning) {
@@ -131,10 +178,19 @@ void Task::start()
         m_scanCompleted.store(false, std::memory_order_release);
     }
 
-    
-    if (curStatus == Status::Failed || curStatus == Status::Waiting) {
+    if (needsRestartCleanup) {
         m_progress.store(0.0, std::memory_order_relaxed);
         releaseCopierSafely(8000);
+        
+        if (m_retiredCopier) {
+            if (m_retiredCopier->isRunning()) {
+                m_result.errorMessage = tr("The previous copy is still stopping. Please retry after it finishes.");
+                setStatus(Status::Failed);
+                qWarning() << "Task: Refusing to overlap a copier retired during restart cleanup:" << m_id;
+                return;
+            }
+            m_retiredCopier.clear();
+        }
 
         if (m_scanFuture.isRunning()) {
             m_scanCancelled.storeRelease(1);
@@ -153,7 +209,6 @@ void Task::start()
         m_scannedFiles.clear();
         m_scannedTotalBytes = 0;
         m_scanCompleted.store(false, std::memory_order_release);
-
         m_historyFileRecords.clear();
 
         m_result.errorMessage.clear();
@@ -165,7 +220,6 @@ void Task::start()
         m_result.totalBytes = 0;
         m_result.fileResults.clear();
 
-        
         resetTimeInfoForRestart();
     }
     
@@ -181,6 +235,14 @@ void Task::start()
         
         m_progress.store(100.0, std::memory_order_relaxed);
         emit progressUpdated(m_progress.load(std::memory_order_relaxed));
+        if (!m_timeInfo.hasStarted()) {
+            m_timeInfo.startTime = m_result.startTime;
+        }
+        m_result.endTime = QDateTime::currentDateTime();
+        m_timeInfo.endTime = m_result.endTime;
+        if (m_timeInfo.hasStarted()) {
+            m_timeInfo.actualDurationMs = m_timeInfo.startTime.msecsTo(m_timeInfo.endTime);
+        }
         setStatus(Status::Completed);
         emit completed(true);
     }
@@ -221,6 +283,17 @@ void Task::resume()
 
 void Task::stop()
 {
+    stopInternal(true, hasRunningWorkers());
+}
+
+void Task::finishStopAfterWorker(bool hadRunningWorkers)
+{
+    stopInternal(false, hadRunningWorkers);
+}
+
+void Task::stopInternal(bool waitForWorkers, bool hadRunningWorkers)
+{
+    m_stopRequested.store(true, std::memory_order_release);
     Status curStatus = m_status.load(std::memory_order_relaxed);
     
     
@@ -235,17 +308,21 @@ void Task::stop()
 
     
     
-    
-    
-    if (curStatus == Status::Pending || curStatus == Status::Waiting) {
+    const bool queuedWithExecution = (curStatus == Status::Pending || curStatus == Status::Waiting) &&
+        (hadRunningWorkers || hasRunningWorkers() ||
+         (curStatus == Status::Waiting &&
+          (m_previousStatus == Status::Running || m_previousStatus == Status::Paused ||
+           m_previousStatus == Status::Scanning)));
+    if ((curStatus == Status::Pending || curStatus == Status::Waiting) && !queuedWithExecution) {
         setStatus(Status::Failed);
         return;
     }
 
-    
-    if (m_copier && (curStatus == Status::Running || curStatus == Status::Paused)) {
-        m_copier->cancel();
-        m_copier->waitForFinished(3000);
+    if (waitForWorkers) {
+        
+        requestStopFromWorker();
+    }
+    if (m_copier && !m_completionEmitted && (curStatus == Status::Running || curStatus == Status::Paused || queuedWithExecution)) {
         
         
         aggregateResultFromCopier();
@@ -267,11 +344,6 @@ void Task::stop()
     }
 
     
-    if (curStatus == Status::Scanning) {
-        cancelScanning();
-    }
-    
-    
     m_result.endTime = QDateTime::currentDateTime();
     m_timeInfo.endTime = m_result.endTime;
     if (m_timeInfo.hasStarted()) {
@@ -279,14 +351,75 @@ void Task::stop()
     }
     
     setStatus(Status::Failed);
+    
+    
+    if (m_completionEmitted) {
+        return;
+    }
+    m_completionEmitted = true;
     emit completed(false);
 }
 
-void Task::requestStopFromWorker()
+void Task::markStopRequested()
 {
-    if (!m_copier) return;
-    m_copier->cancel();
-    m_copier->waitForFinished(3000);
+    m_stopRequested.store(true, std::memory_order_release);
+    m_scanCancelled.storeRelease(1);
+    m_scanSkipCompletion.storeRelease(1);
+
+    
+    
+    if (m_copier) {
+        m_copier->cancel();
+    }
+}
+
+void Task::clearStopRequested()
+{
+    m_stopRequested.store(false, std::memory_order_release);
+}
+
+bool Task::requestStopFromWorker(int copierTimeoutMs, int scanTimeoutMs)
+{
+    const Status curStatus = m_status.load(std::memory_order_relaxed);
+    const bool stopRequested = m_stopRequested.load(std::memory_order_acquire);
+
+    
+    
+    if (m_copier && (stopRequested || curStatus == Status::Running || curStatus == Status::Paused)) {
+        m_copier->cancel();
+        m_copier->waitForFinished(copierTimeoutMs);
+    }
+
+    if (curStatus == Status::Scanning || (stopRequested && m_scanFuture.isRunning())) {
+        m_scanCancelled.storeRelease(1);
+        m_scanSkipCompletion.storeRelease(1);
+        if (m_scanFuture.isRunning()) {
+            QElapsedTimer timer;
+            timer.start();
+            while (m_scanFuture.isRunning() && timer.elapsed() < scanTimeoutMs) {
+                QThread::msleep(10);
+            }
+            if (m_scanFuture.isRunning()) {
+                qWarning() << "Task: scan thread did not finish within" << scanTimeoutMs << "ms timeout";
+            }
+        }
+    }
+
+    return !hasRunningWorkers();
+}
+
+bool Task::stopAndWait(int timeoutMs)
+{
+    const bool hadRunningWorkers = hasRunningWorkers();
+    markStopRequested();
+    const bool workersStopped = requestStopFromWorker(timeoutMs, timeoutMs);
+    finishStopAfterWorker(hadRunningWorkers);
+    return workersStopped && !hasRunningWorkers();
+}
+
+bool Task::hasRunningWorkers() const
+{
+    return (m_copier && m_copier->isRunning()) || m_scanFuture.isRunning();
 }
 
 void Task::cancelCopier()
@@ -298,13 +431,37 @@ void Task::cancelCopier()
         
         aggregateResultFromCopier();
     }
+    
+    
+    const bool previewScanOnly = m_status.load(std::memory_order_relaxed) == Status::Scanning &&
+        !m_copier && m_scanFuture.isRunning() && !m_result.startTime.isValid();
+    
+    
+    
+    const bool waitingPreviewOnly = m_status.load(std::memory_order_relaxed) == Status::Waiting &&
+        m_previousStatus == Status::Scanning && !m_copier && !m_result.startTime.isValid();
     if (m_status.load(std::memory_order_relaxed) == Status::Scanning) {
         cancelScanning();
+    } else if (waitingPreviewOnly && m_scanFuture.isRunning()) {
+        
+        m_scanCancelled.storeRelease(1);
+        m_scanSkipCompletion.storeRelease(1);
     }
     m_shuttingDown.store(true);
 
     Status cur = m_status.load(std::memory_order_relaxed);
-    if (cur == Status::Running || cur == Status::Paused || cur == Status::Scanning) {
+    if (previewScanOnly || waitingPreviewOnly) {
+        setStatus(Status::Pending);
+        return;
+    }
+    
+    
+    
+    const bool waitingWithExecution = cur == Status::Waiting &&
+        (m_copier != nullptr || m_previousStatus == Status::Running ||
+         m_previousStatus == Status::Paused || m_previousStatus == Status::Scanning);
+    if (cur == Status::Running || cur == Status::Paused || cur == Status::Scanning || waitingWithExecution) {
+        if (m_copier) aggregateResultFromCopier();
         m_result.endTime = QDateTime::currentDateTime();
         m_timeInfo.endTime = m_result.endTime;
         if (m_timeInfo.hasStarted()) {
@@ -371,10 +528,23 @@ QList<SubTaskProgress> Task::getSubTasks() const
             } else if (!m_historyFileRecords.isEmpty()) {
                 
                 
-                QString destBase = m_config.destinationPaths[i];
+                
+                
+                const auto ownerOf = [this, numDests](const FileProgress& fp) -> int {
+                    if (!fp.destinationPath.isEmpty()) {
+                        const QString path = QDir::cleanPath(fp.destinationPath);
+                        for (int d = 0; d < numDests; ++d) {
+                            const QString base = QDir::cleanPath(m_config.destinationPaths[d]);
+                            if (path.compare(base, Qt::CaseInsensitive) == 0 ||
+                                path.startsWith(base + QLatin1Char('/'), Qt::CaseInsensitive)) {
+                                return d;
+                            }
+                        }
+                    }
+                    return (fp.destIndex >= 0 && fp.destIndex < numDests) ? fp.destIndex : -1;
+                };
                 for (const FileProgress& fp : m_historyFileRecords) {
-                    if (fp.destinationPath.startsWith(destBase, Qt::CaseInsensitive) || 
-                        fp.destinationPath.isEmpty()) {
+                    if (ownerOf(fp) == i) {
                         st.copyFiles.append(fp);
                     }
                 }
@@ -437,11 +607,19 @@ void Task::setCreateTime(const QDateTime& createTime)
 void Task::setName(const QString& name)
 {
     m_config.taskName = name;
+    
+    m_result.taskName = name;
 }
 
 void Task::setConfig(const TaskConfig& config)
 {
     m_config = config;
+    
+    
+    m_result.taskName = config.taskName;
+    m_result.sourcePath = config.sourcePath;
+    m_result.destinationPaths = config.destinationPaths;
+    m_result.checksumAlgorithm = config.checksumAlgorithm;
 }
 
 TaskResult Task::getResult() const
@@ -602,6 +780,7 @@ void Task::aggregateResultFromCopier()
 		fr.size = fp.size;
 		fr.checksum = fp.checksum;
 		fr.verified = (fp.status == FileStatus::Completed);
+		fr.skipped = (fp.status == FileStatus::Skipped);
 		
 		
 		if (fp.status == FileStatus::Failed) {
@@ -617,8 +796,11 @@ void Task::onCopyCompleted(bool success)
 {
     
     
+    
+    
+    
     Status curStatus = m_status.load(std::memory_order_relaxed);
-    if (curStatus == Status::Failed) {
+    if (curStatus == Status::Failed || m_stopRequested.load(std::memory_order_acquire)) {
         qDebug() << "Task: Ignoring onCopyCompleted callback - task was already stopped";
         return;
     }
@@ -769,10 +951,21 @@ void Task::onSubTaskProgressUpdated(int destIndex, qint64 bytesCopied, qint64 to
             
             
             double bytesPerMs = smoothedSpeedMBps * 1024.0 * 1024.0 / 1000.0;
-            qint64 remainingMs = static_cast<qint64>(remainingBytes / bytesPerMs);
+            const double remainingMsD = (bytesPerMs > 0.0 && std::isfinite(bytesPerMs))
+                ? (static_cast<double>(remainingBytes) / bytesPerMs) : 0.0;
+            qint64 remainingMs = 0;
+            if (std::isfinite(remainingMsD) && remainingMsD > 0.0) {
+                const double maxMsD = static_cast<double>((std::numeric_limits<qint64>::max)());
+                remainingMs = remainingMsD >= maxMsD ? (std::numeric_limits<qint64>::max)()
+                                                     : static_cast<qint64>(remainingMsD);
+            }
             
             
-            subTaskInfo.timeInfo.estimatedEndTime = QDateTime::currentDateTime().addMSecs(remainingMs);
+            const QDateTime nowEta = QDateTime::currentDateTime();
+            const QDateTime maxIsoEta(QDate(9999, 12, 31), QTime(23, 59, 59), nowEta.timeZone());
+            qint64 maxDeltaEtaMs = nowEta.msecsTo(maxIsoEta);
+            if (maxDeltaEtaMs < 0) maxDeltaEtaMs = 0;
+            subTaskInfo.timeInfo.estimatedEndTime = nowEta.addMSecs(qMin(remainingMs, maxDeltaEtaMs));
             
             
             if (subTaskInfo.timeInfo.hasStarted()) {
@@ -796,7 +989,9 @@ void Task::resetTimeInfoForRestart()
     
     m_timeInfo = TaskTimeInfo();
     m_subTaskTimeInfo.clear();
+    m_result.startTime = QDateTime();
     m_result.endTime = QDateTime();
+    m_result.avgSpeedMBps = 0.0;
 }
 
 void Task::startCopyPhase()
@@ -814,29 +1009,47 @@ void Task::startCopyPhase()
     copyConfig.parallelCopy = m_config.parallelCopy;
     
     m_copier = std::make_unique<FileCopier>(copyConfig, this);
+    const quint64 generation = m_copyGeneration;
     
     
     if (hasScannedFiles()) {
         m_copier->setPreScannedFiles(m_scannedFiles, m_scannedTotalBytes);
         
         
+        
+        
+        
         if (!m_scanCompleted.load(std::memory_order_acquire)) {
             qDebug() << "Task::startCopyPhase: Scanning was not completed. Enabling continue-scanning mode."
                      << m_scannedFiles.size() << "pre-scanned files will be copied first,"
                      << "then remaining files will be scanned and copied.";
-            m_copier->setContinueScanning(true);
+        } else {
+            qDebug() << "Task::startCopyPhase: Using completed pre-scan snapshot with"
+                     << m_scannedFiles.size() << "files; continue-scanning appends files added since the scan.";
         }
+        m_copier->setContinueScanning(true);
     }
     
     
-    connect(m_copier.get(), &FileCopier::progressUpdated,
-            this, &Task::onCopyProgressUpdated, Qt::QueuedConnection);
-    connect(m_copier.get(), &FileCopier::completed,
-            this, &Task::onCopyCompleted, Qt::QueuedConnection);
+    
+    connect(m_copier.get(), &FileCopier::progressUpdated, this,
+            [this, generation](qint64 bytesCopied, qint64 totalBytes) {
+        if (generation != m_copyGeneration) return;
+        onCopyProgressUpdated(bytesCopied, totalBytes);
+    }, Qt::QueuedConnection);
+    connect(m_copier.get(), &FileCopier::completed, this,
+            [this, generation](bool success) {
+        if (generation != m_copyGeneration) return;
+        onCopyCompleted(success);
+    }, Qt::QueuedConnection);
     
     
-    connect(m_copier.get(), &FileCopier::subTaskProgressUpdated,
-            this, &Task::onSubTaskProgressUpdated, Qt::QueuedConnection);
+    connect(m_copier.get(), &FileCopier::subTaskProgressUpdated, this,
+            [this, generation](int destIndex, qint64 bytesCopied, qint64 totalBytes,
+                               double smoothedSpeedMBps) {
+        if (generation != m_copyGeneration) return;
+        onSubTaskProgressUpdated(destIndex, bytesCopied, totalBytes, smoothedSpeedMBps);
+    }, Qt::QueuedConnection);
     
     m_copier->start();
 }
@@ -876,10 +1089,12 @@ void Task::generateReports()
 
         
         
+        
         const QString reportSourcePath =
-            !m_result.sourcePath.isEmpty() ? m_result.sourcePath : m_config.sourcePath;
+            !m_config.sourcePath.isEmpty() ? m_config.sourcePath : m_result.sourcePath;
         if (FileCopier::pathOverlapsSource(reportSourcePath, destPath)) {
             qWarning() << "Task: Skip report for destination (overlaps source):" << destPath;
+            m_lastErrorKind.store(static_cast<int>(ErrorKind::Report), std::memory_order_relaxed);
             emit errorOccurred(tr("Report skipped, destination overlaps the source directory: %1").arg(destPath));
             continue;
         }
@@ -913,6 +1128,7 @@ void Task::generateReports()
                 fr.size = fp.size;
                 fr.checksum = fp.checksum;
                 fr.verified = (fp.status == FileStatus::Completed);
+                fr.skipped = (fp.status == FileStatus::Skipped);
                 if (fp.status == FileStatus::Failed) {
                     fr.errorMessage = fp.errorMessage.isEmpty() ? tr("Copy failed") : fp.errorMessage;
                 } else if (fp.status == FileStatus::Skipped) {
@@ -936,10 +1152,57 @@ void Task::generateReports()
         QString fileName = QString("%1_%2").arg(i + 1).arg(timeStr);
         QString basePath = QDir::cleanPath(QDir(destPath).filePath(fileName));
 
-        job.htmlPath = basePath + ".html";
-        job.mhlPath = basePath + ".mhl";
+        
+        
+        
+        
+        auto tryReserveBase = [&](const QString& candidateBase) {
+            const QStringList targets = isMhlCompatible
+                ? QStringList{ candidateBase + QStringLiteral(".html"), candidateBase + QStringLiteral(".mhl") }
+                : QStringList{ candidateBase + QStringLiteral(".html"),
+                               candidateBase + QStringLiteral("_") + incompatibleAlgoName + QStringLiteral(".txt") };
+            QStringList created;
+            for (const QString& target : targets) {
+                QFile placeholder(target);
+                if (!placeholder.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+                    for (const QString& done : created) QFile::remove(done);
+                    return false;
+                }
+                placeholder.close();
+                created.append(target);
+            }
+            return true;
+        };
+
+        QString chosenBase;
+        for (int suffix = 1; suffix <= 100 && chosenBase.isEmpty(); ++suffix) {
+            const QString candidate = (suffix == 1)
+                ? basePath : QString("%1_%2").arg(basePath).arg(suffix);
+            if (tryReserveBase(candidate)) {
+                chosenBase = candidate;
+            }
+        }
+        if (chosenBase.isEmpty()) {
+            
+            static std::atomic<int> extraSuffixCounter{1000};
+            for (int attempt = 0; attempt < 1000 && chosenBase.isEmpty(); ++attempt) {
+                const QString candidate = QString("%1_%2").arg(basePath).arg(extraSuffixCounter.fetch_add(1));
+                if (tryReserveBase(candidate)) {
+                    chosenBase = candidate;
+                }
+            }
+        }
+        if (chosenBase.isEmpty()) {
+            qWarning() << "Task: Cannot reserve a unique report base name in" << destPath;
+            m_lastErrorKind.store(static_cast<int>(ErrorKind::Report), std::memory_order_relaxed);
+            emit errorOccurred(tr("Report generation failed: cannot reserve a unique report file name in %1").arg(destPath));
+            continue;
+        }
+
+        job.htmlPath = chosenBase + ".html";
+        job.mhlPath = chosenBase + ".mhl";
         if (!isMhlCompatible) {
-            job.txtPath = basePath + "_" + incompatibleAlgoName + ".txt";
+            job.txtPath = chosenBase + "_" + incompatibleAlgoName + ".txt";
         }
         jobs.append(std::move(job));
     }
@@ -963,6 +1226,13 @@ void Task::generateReports()
             
             auto generator = std::make_unique<ReportGenerator>(reportConfig);
             generator->setTaskResult(job.result);
+            bool htmlCommitted = false;
+            bool sidecarCommitted = false;
+            QObject::connect(generator.get(), &ReportGenerator::reportGenerated, generator.get(),
+                [&htmlCommitted, &sidecarCommitted](const QString& format, const QString&) {
+                    if (format == QLatin1String("HTML")) htmlCommitted = true;
+                    else sidecarCommitted = true;
+                });
             QObject::connect(generator.get(), &ReportGenerator::errorOccurred, generator.get(),
                 [safeThis](const QString& error) {
                     QMetaObject::invokeMethod(safeThis, [safeThis, error]() {
@@ -970,6 +1240,7 @@ void Task::generateReports()
                         qWarning() << "Task: Report generation failed:" << error;
                         
                         
+                        safeThis->m_lastErrorKind.store(static_cast<int>(ErrorKind::Report), std::memory_order_relaxed);
                         emit safeThis->errorOccurred(Task::tr("Report generation failed: %1").arg(error));
                     }, Qt::QueuedConnection);
                 });
@@ -980,6 +1251,17 @@ void Task::generateReports()
                 generator->generateMHL(job.mhlPath);
             } else {
                 generator->generateChecksumTXT(job.txtPath);
+            }
+
+            
+            if (!htmlCommitted) {
+                const QFileInfo fi(job.htmlPath);
+                if (fi.exists() && fi.size() == 0) QFile::remove(job.htmlPath);
+            }
+            const QString sidecarPath = isMhlCompatible ? job.mhlPath : job.txtPath;
+            if (!sidecarCommitted) {
+                const QFileInfo fi(sidecarPath);
+                if (fi.exists() && fi.size() == 0) QFile::remove(sidecarPath);
             }
         }
     });
@@ -1083,6 +1365,12 @@ void Task::setHistoryStats(int totalFiles, int successFiles, int failedFiles,
     }
 }
 
+void Task::setHistoryProgress(double progress)
+{
+    if (progress <= 0.0 || !qIsFinite(progress)) return;
+    m_progress.store(qMin(progress, 100.0), std::memory_order_relaxed);
+}
+
 void Task::setHistorySubTaskTimeInfo(const QMap<QString, SubTaskTimeRecord>& subTaskTimeRecords, qint64 copyDurationMs, double avgSpeedMBps)
 {
     for (auto it = subTaskTimeRecords.constBegin(); it != subTaskTimeRecords.constEnd(); ++it) {
@@ -1098,8 +1386,18 @@ void Task::setHistorySubTaskTimeInfo(const QMap<QString, SubTaskTimeRecord>& sub
     
     aggregateSubTaskTiming();
 
+    
+    
+    if (m_result.startTime.isValid()) {
+        m_timeInfo.startTime = m_result.startTime;
+    }
+    if (m_result.endTime.isValid()) {
+        m_timeInfo.endTime = m_result.endTime;
+    }
     if (copyDurationMs > 0) {
         m_timeInfo.actualDurationMs = copyDurationMs;
+    } else if (m_timeInfo.startTime.isValid() && m_timeInfo.endTime.isValid()) {
+        m_timeInfo.actualDurationMs = m_timeInfo.startTime.msecsTo(m_timeInfo.endTime);
     }
     if (avgSpeedMBps > 0) {
         m_timeInfo.avgSpeedMBps = avgSpeedMBps;
@@ -1244,7 +1542,10 @@ void Task::aggregateSubTaskTiming()
 void Task::startScanning()
 {
     
-    if (m_status.load(std::memory_order_relaxed) != Status::Pending) {
+    
+    
+    const Status cur = m_status.load(std::memory_order_relaxed);
+    if (cur != Status::Pending && !(cur == Status::Scanning && !hasRunningWorkers())) {
         return;
     }
     
@@ -1270,6 +1571,7 @@ void Task::startScanning()
         qint64 totalBytes = 0;
         int filesFound = 0;
         qint64 lastProgressEmitMs = 0;  
+        QString scanError;
 
         QFileInfo sourceInfo(sourcePath);
 
@@ -1284,9 +1586,13 @@ void Task::startScanning()
             totalBytes += info.size;
             filesFound = 1;
         } else if (sourceInfo.isDir()) {
+            QString unreadableDir;
+            if (!DiskUtils::isDirectoryTreeReadable(sourcePath, &unreadableDir)) {
+                scanError = tr("Cannot enumerate source directory: %1").arg(unreadableDir);
+            }
             QDirIterator it(sourcePath, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot,
                            QDirIterator::Subdirectories);
-            while (it.hasNext()) {
+            while (scanError.isEmpty() && it.hasNext()) {
                 if (!safeThis || safeThis->m_scanCancelled.loadAcquire() || safeThis->m_shuttingDown.load()) {
                     break;
                 }
@@ -1318,14 +1624,32 @@ void Task::startScanning()
                     }
                 }
             }
+        } else {
+            
+            
+            
+            scanError = tr("Source path does not exist: %1").arg(sourcePath);
         }
 
         
         if (!safeThis || safeThis->m_shuttingDown.load()) return;
-        QMetaObject::invokeMethod(safeThis.data(), [safeThis, foundFiles, totalBytes, filesFound]() {
+        QMetaObject::invokeMethod(safeThis.data(), [safeThis, foundFiles, totalBytes, filesFound, scanError]() {
             if (!safeThis || safeThis->m_shuttingDown.load()) return;
             if (safeThis->m_scanCancelled.loadAcquire() || safeThis->m_scanSkipCompletion.loadAcquire()) {
                 
+                return;
+            }
+            if (!scanError.isEmpty()) {
+                safeThis->m_scannedFiles.clear();
+                safeThis->m_scannedTotalBytes = 0;
+                safeThis->m_result.errorMessage = scanError;
+                safeThis->m_lastErrorKind.store(static_cast<int>(ErrorKind::Scan), std::memory_order_relaxed);
+                safeThis->setStatus(Status::Failed);
+                
+                
+                emit safeThis->errorOccurred(scanError);
+                safeThis->m_completionEmitted = true;
+                emit safeThis->completed(false);
                 return;
             }
 

@@ -49,12 +49,13 @@ signals:
     void startWorker(const QString& directoryPath, qint64 testSizeMB);
 
 private slots:
-    void onWorkerFinished();
+    void onWorkerFinished(quint64 runId);
 
 private:
     QThread* m_workerThread;
     DiskSpeedWorker* m_worker;
     QAtomicInt m_running;
+    quint64 m_runId;
 };
 
 
@@ -70,6 +71,9 @@ public:
     void pause();
     void resume();
     bool isPaused() const;
+    
+    
+    void resetCancelAndPauseFlags();
 
 public slots:
     void doTest(const QString& directoryPath, qint64 testSizeMB);
@@ -90,17 +94,19 @@ signals:
 private:
     double measureWriteSpeed(const QString& testFile, qint64 size);
     double measureReadSpeed(const QString& testFile, qint64 size);
+    static qint64 calculateBoundedTestSize(qint64 requestedBytes, qint64 availableBytes);
     void checkPause();
     double calculateAverage(const QVector<double>& values, int testCount);
     
     QAtomicInt m_cancelled;
     QAtomicInt m_paused;
     QMutex m_pauseMutex;
-    bool m_fallbackDirCreatedByUs = false;  
     QWaitCondition m_pauseCondition;
     
     QVector<double> m_writeSpeedHistory;
     QVector<double> m_readSpeedHistory;
+
+    friend class TestDiskSpeedTester;
 };
 
 #endif 

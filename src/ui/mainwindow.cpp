@@ -41,6 +41,7 @@
 #include <memory>
 #include <thread>
 #include <cstdlib>
+#include <cmath>
 
 #ifdef Q_OS_WIN
 #include "platform/windows/windowsdeviceinfo.h"
@@ -944,6 +945,7 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
 			if (result) *result = 0;
 			if (msg->wParam) {
 				qInfo() << "[MainWindow] WM_ENDSESSION confirmed, initiating shutdown cleanup";
+				m_sessionEnding.store(true);
 				QMetaObject::invokeMethod(this, [this]() {
 					close();   
 				}, Qt::QueuedConnection);
@@ -972,12 +974,10 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
 									QString drive = QString("%1:").arg(driveLetter);
 
 									if (m_configPanel) {
-										if (m_configPanel->isDriveManuallyRemoved(drive)) {
-											qDebug() << "Drive" << drive << "re-mounted after safe removal, keeping hidden";
-										} else {
-											m_configPanel->unmarkDriveAsRemoved(drive);
-											tryLoadDeviceInfo(drive, 0);
-										}
+										
+										
+										m_configPanel->unmarkDriveAsRemoved(drive);
+										tryLoadDeviceInfo(drive, 0);
 									} else {
 										tryLoadDeviceInfo(drive, 0);
 									}
@@ -1028,12 +1028,17 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
 						DEV_BROADCAST_VOLUME* pVolume = reinterpret_cast<DEV_BROADCAST_VOLUME*>(pHdr);
 						DWORD unitmask = pVolume->dbcv_unitmask;
 
-						m_stoppedTasksForQueryRemove.clear();
+						bool queryRemoveAllowed = true;
 
 						for (int i = 0; i < 26; i++) {
 							if (unitmask & (1 << i)) {
 								QChar driveLetter = QChar('A' + i);
 								QString drive = QString("%1:").arg(driveLetter);
+
+								
+								
+								
+								QList<StoppedTaskInfo> stoppedThisRound;
 
 								qDebug() << "Device query remove:" << drive;
 
@@ -1048,36 +1053,38 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
 									}
 									QList<std::shared_ptr<Task>> tasks = m_taskManager->getTasks();
 									for (const auto& task : tasks) {
-										Task::Status status = task->getStatus();
-										if (status != Task::Status::Running && status != Task::Status::Paused &&
-											status != Task::Status::Waiting && status != Task::Status::Pending) {
-											continue;
+										const Task::Status status = task->getStatus();
+										const bool wasActive = Task::isActiveStatus(status);
+										if (!wasActive && !task->hasRunningWorkers()) continue;
+										if (!TaskConfigPanel::isTaskOnDrive(task->getConfig(), driveRoot)) continue;
+
+										
+										
+										const bool stopped = m_taskManager->stopTaskAndWait(task->getId());
+										if (wasActive && stopped) {
+											stoppedThisRound.append({task->getId(), status, drive});
 										}
-										TaskConfig config = task->getConfig();
-										bool shouldStop = false;
-										QString sourceDrive = TaskConfigPanel::getDriveRoot(config.sourcePath);
-										if (!sourceDrive.isEmpty() && DiskUtils::areSameDisk(sourceDrive, driveRoot)) {
-											shouldStop = true;
-										}
-										if (!shouldStop) {
-											for (const QString& destPath : config.destinationPaths) {
-												QString destDrive = TaskConfigPanel::getDriveRoot(destPath);
-												if (!destDrive.isEmpty() && DiskUtils::areSameDisk(destDrive, driveRoot)) {
-													shouldStop = true;
-													break;
-												}
-											}
-										}
-										if (shouldStop) {
-											m_stoppedTasksForQueryRemove.append({task->getId(), status});
-											m_taskManager->stopTask(task->getId());
+										if (!stopped) {
+											queryRemoveAllowed = false;
+											qWarning() << "Deny device removal because task is still stopping:"
+													   << task->getId();
 										}
 									}
 								}
+
+								QStringList restoppedIds;
+								for (const StoppedTaskInfo& info : stoppedThisRound) restoppedIds << info.taskId;
+								m_stoppedTasksForQueryRemove.erase(
+									std::remove_if(m_stoppedTasksForQueryRemove.begin(), m_stoppedTasksForQueryRemove.end(),
+										[&drive, &restoppedIds](const StoppedTaskInfo& info) {
+											return info.drive == drive && restoppedIds.contains(info.taskId);
+										}),
+									m_stoppedTasksForQueryRemove.end());
+								m_stoppedTasksForQueryRemove.append(stoppedThisRound);
 							}
 						}
 
-						if (result) *result = TRUE;
+						if (result) *result = queryRemoveAllowed ? TRUE : BROADCAST_QUERY_DENY;
 						return true;
 					}
 				}
@@ -1085,9 +1092,35 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
 			else if (msg->wParam == DBT_DEVICEQUERYREMOVEFAILED) {
 				qDebug() << "Device query remove failed, restoring stopped tasks";
 				if (m_taskManager && !m_stoppedTasksForQueryRemove.isEmpty()) {
+					
+					
+					QStringList failedDrives;
+					if (msg->lParam) {
+						DEV_BROADCAST_HDR* pHdr = reinterpret_cast<DEV_BROADCAST_HDR*>(msg->lParam);
+						if (pHdr->dbch_size >= sizeof(DEV_BROADCAST_VOLUME) &&
+							pHdr->dbch_devicetype == DBT_DEVTYP_VOLUME) {
+							DEV_BROADCAST_VOLUME* pVolume = reinterpret_cast<DEV_BROADCAST_VOLUME*>(pHdr);
+							for (int i = 0; i < 26; i++) {
+								if (pVolume->dbcv_unitmask & (1 << i)) {
+									failedDrives << QString("%1:").arg(QChar('A' + i));
+								}
+							}
+						}
+					}
+					QList<StoppedTaskInfo> tasksToRestore;
+					QList<StoppedTaskInfo> tasksToKeep;
+					for (const auto& info : m_stoppedTasksForQueryRemove) {
+						if (failedDrives.isEmpty() || failedDrives.contains(info.drive)) {
+							tasksToRestore.append(info);
+						} else {
+							tasksToKeep.append(info);
+						}
+					}
+					m_stoppedTasksForQueryRemove = tasksToKeep;
+
 					QList<std::shared_ptr<Task>> tasks = m_taskManager->getTasks();
 					int restoredCount = 0;
-					for (const auto& info : m_stoppedTasksForQueryRemove) {
+					for (const auto& info : tasksToRestore) {
 						for (const auto& task : tasks) {
 							if (task->getId() == info.taskId) {
 								
@@ -1101,7 +1134,6 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
 							}
 						}
 					}
-					m_stoppedTasksForQueryRemove.clear();
 					if (restoredCount > 0) {
 						qWarning() << "Device eject vetoed:" << restoredCount
 								   << "stopped task(s) reset to Pending, manual restart required";
@@ -1125,6 +1157,8 @@ void MainWindow::tryLoadDeviceInfo(const QString& drive, int attempt)
 
 	if (attempt >= maxAttempts) {
 		qWarning() << "Failed to load device info for" << drive << "after" << maxAttempts << "attempts";
+		QStorageInfo currentDrive(drive.left(2) + "/");
+		if (!currentDrive.isValid() || !currentDrive.isReady()) return;
 		
 		if (m_configPanel) {
 			m_configPanel->setInfoMessage(tr("Drive connected: %1").arg(drive), false);
@@ -1150,6 +1184,14 @@ void MainWindow::tryLoadDeviceInfo(const QString& drive, int attempt)
 				if (!deviceReady && attempt < 2) {
 					qDebug() << "Device not ready, retrying..." << drive << "attempt" << attempt + 1;
 					self->tryLoadDeviceInfo(drive, attempt + 1);
+					return;
+				}
+
+				
+				
+				QStorageInfo currentDrive(drive.left(2) + "/");
+				if (!currentDrive.isValid() || !currentDrive.isReady()) {
+					qDebug() << "Drive disappeared before connection notification:" << drive;
 					return;
 				}
 
@@ -1211,50 +1253,26 @@ void MainWindow::handleDriveRemoved(const QString& drive)
 
 	for (const auto& task : tasks) {
 		Task::Status status = task->getStatus();
-		
-		if (status != Task::Status::Running && status != Task::Status::Paused &&
-			status != Task::Status::Waiting && status != Task::Status::Pending) {
-			continue;
-		}
+		if (!Task::isActiveStatus(status)) continue;
 
-		TaskConfig config = task->getConfig();
-		bool shouldStop = false;
+		if (!TaskConfigPanel::isTaskOnDrive(task->getConfig(), driveRoot)) continue;
 
-		
-		QString sourceDrive = TaskConfigPanel::getDriveRoot(config.sourcePath);
-		if (!sourceDrive.isEmpty() && DiskUtils::areSameDisk(sourceDrive, driveRoot)) {
-			shouldStop = true;
-		}
+		hasAffectedTasks = true;
+		QString taskName = task->getName();
+		qDebug() << "Stopping task" << taskName << "because drive" << drive << "was removed";
+		m_taskManager->stopTaskAsync(task->getId());
 
 		
-		if (!shouldStop) {
-			for (const QString& destPath : config.destinationPaths) {
-				QString destDrive = TaskConfigPanel::getDriveRoot(destPath);
-				if (!destDrive.isEmpty() && DiskUtils::areSameDisk(destDrive, driveRoot)) {
-					shouldStop = true;
-					break;
-				}
-			}
-		}
-
-		if (shouldStop) {
-			hasAffectedTasks = true;
-			QString taskName = config.taskName;
-			qDebug() << "Stopping task" << taskName << "because drive" << drive << "was removed";
-			m_taskManager->stopTask(task->getId());
-
-			
-			if (m_listPanel) {
-				m_listPanel->addLogEntry(
-					tr("Task \"%1\" stopped: drive %2 removed").arg(taskName).arg(drive),
-					TaskListPanel::LogType::Warning);
-			}
+		if (m_listPanel) {
+			m_listPanel->addLogEntry(
+				tr("Task \"%1\" is stopping: drive %2 removed").arg(taskName).arg(drive),
+				TaskListPanel::LogType::Warning);
 		}
 	}
 
 	if (hasAffectedTasks && m_configPanel) {
 		m_configPanel->setInfoMessage(
-			tr("Drive %1 removed — affected tasks have been stopped").arg(drive), true);
+			tr("Drive %1 removed — affected tasks are stopping").arg(drive), true);
 	}
 }
 
@@ -1273,7 +1291,7 @@ void MainWindow::checkAndCleanupRemovedDrive(const QString& drive)
 
 		bool driveExists = false;
 #ifdef Q_OS_WIN
-		QString driveCheck = drivePath.left(2);
+		QString driveCheck = drivePath.left(2) + "\\";
 		UINT driveType = GetDriveTypeW(reinterpret_cast<LPCWSTR>(driveCheck.utf16()));
 		driveExists = (driveType == DRIVE_REMOVABLE || driveType == DRIVE_FIXED ||
 		               driveType == DRIVE_REMOTE || driveType == DRIVE_CDROM);
@@ -1343,6 +1361,14 @@ void MainWindow::closeEvent(QCloseEvent* event)
 	
 	if (m_closeEventWaiting) {
 		event->ignore();
+		return;
+	}
+
+	
+	
+	if (m_sessionEnding.load()) {
+		proceedWithShutdown();
+		event->accept();
 		return;
 	}
 
@@ -1526,9 +1552,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
 		m_closeEventWaiting = true;
 
 		
-		if (m_importCancelFlag) m_importCancelFlag->store(true);
-		if (m_exportCancelFlag) m_exportCancelFlag->store(true);
-
+		
 		auto* waitDlg = new QDialog(this);
 		waitDlg->setWindowTitle(tr("Safety Notice"));
 		waitDlg->setWindowFlags(waitDlg->windowFlags() & ~Qt::WindowCloseButtonHint & ~Qt::WindowContextHelpButtonHint);
@@ -1565,6 +1589,11 @@ void MainWindow::closeEvent(QCloseEvent* event)
 		});
 		pollTimer->start();
 
+		
+		
+		connect(waitDlg, &QDialog::rejected, this, [this]() {
+			m_closeEventWaiting = false;
+		});
 		connect(waitDlg, &QDialog::finished, this, [this, waitDlg]() {
 			if (!m_closeEventWaiting) {
 				waitDlg->deleteLater();
@@ -1640,14 +1669,6 @@ void MainWindow::proceedWithShutdown(bool showProgressDialog)
 
 	
 	
-	
-	
-	
-	std::thread([]() {
-		QThread::sleep(60);
-		qCritical() << "SHUTDOWN WATCHDOG: Force exiting process after 60s timeout!";
-		_exit(0);
-	}).detach();
 
 	qInfo() << "Shutdown: Starting...";
 
@@ -1845,9 +1866,7 @@ void MainWindow::proceedWithShutdown(bool showProgressDialog)
 			<< QThreadPool::globalInstance()->activeThreadCount() << ")...";
 	updateProgress(tr("Waiting for threads to finish..."), 53);
 	{
-		QElapsedTimer timer;
-		timer.start();
-		while (QThreadPool::globalInstance()->activeThreadCount() > 0 && timer.elapsed() < 3000) {
+		while (QThreadPool::globalInstance()->activeThreadCount() > 0) {
 			QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 			QThread::msleep(50);
 		}
@@ -2151,7 +2170,8 @@ void MainWindow::onExportTasks()
 
 	(void)QtConcurrent::run([self, selectedIds, exportAll, isArchiveTab, repo, exportPath, options,
 		safeLabelLine1, safeLabelLine1b, safeLabelLine2, safeProgressBar, safeActionBtn, safeExportDlg, cancelFlag, exportDone]() {
-	ShardManager::ThreadDbScope dbScope;
+		try {
+		ShardManager::ThreadDbScope dbScope;
 
 		if (!self || self->m_shuttingDown.load()) {
 			QMetaObject::invokeMethod(self, [self, safeExportDlg, exportDone, isArchiveTab]() {
@@ -2234,16 +2254,17 @@ void MainWindow::onExportTasks()
 		}, Qt::QueuedConnection);
 
 		QList<TaskRecord> tasks;
+		bool tasksQueryOk = true;
 		if (!exportAll) {
-			tasks = repo->getTasksByIds(selectedIds);
+			tasks = repo->getTasksByIds(selectedIds, &tasksQueryOk);
 		} else if (isArchiveTab) {
-			tasks = repo->getArchivedTasks();
+			tasks = repo->getArchivedTasks(&tasksQueryOk);
 		} else {
-			tasks = repo->getAllVisibleTasks();
+			tasks = repo->getAllVisibleTasks(&tasksQueryOk);
 		}
 
-		if (tasks.isEmpty()) {
-			QMetaObject::invokeMethod(self, [self, safeExportDlg, exportDone, isArchiveTab]() {
+		if (!tasksQueryOk || tasks.isEmpty()) {
+			QMetaObject::invokeMethod(self, [self, safeExportDlg, exportDone, isArchiveTab, tasksQueryOk]() {
 				if (!self) return;
 				exportDone->store(true);
 				self->m_isExporting.store(false); if (self->m_listPanel) self->m_listPanel->setImportExportActive(false, !isArchiveTab);
@@ -2256,7 +2277,12 @@ void MainWindow::onExportTasks()
 						break;
 					}
 				}
-				QMessageBox::information(self, MainWindow::tr("Export Tasks"), MainWindow::tr("No tasks to export."));
+				if (!tasksQueryOk) {
+					QMessageBox::warning(self, MainWindow::tr("Export Failed"),
+						MainWindow::tr("Failed to read task data from the database. Export aborted."));
+				} else {
+					QMessageBox::information(self, MainWindow::tr("Export Tasks"), MainWindow::tr("No tasks to export."));
+				}
 			}, Qt::QueuedConnection);
 			return;
 		}
@@ -2437,7 +2463,7 @@ void MainWindow::onExportTasks()
 					return;
 				}
 
-				if (result.fileCount <= 0) {
+				if (!result.errorMessage.isEmpty() || result.fileCount <= 0) {
 					QString errorDetail;
 					if (result.fileCount == -1) {
 						errorDetail = MainWindow::tr("Insufficient disk space.");
@@ -2475,6 +2501,23 @@ void MainWindow::onExportTasks()
 				if (safeLabelLine2) safeLabelLine2->setText(QDir::toNativeSeparators(result.outputDir));
 				if (safeExportDlg) safeExportDlg->adjustSize();
 			}, Qt::QueuedConnection);
+		} catch (...) {
+			qCritical() << "Export: Unhandled worker exception";
+			if (self) {
+				QMetaObject::invokeMethod(self, [self, safeExportDlg, exportDone, isArchiveTab]() {
+					if (!self) return;
+					exportDone->store(true);
+					if (self->m_listPanel) {
+						self->m_listPanel->addLogEntry(MainWindow::tr("Export failed: unexpected worker error."),
+							TaskListPanel::LogType::Error);
+						self->m_listPanel->setImportExportActive(false, !isArchiveTab);
+					}
+					if (safeExportDlg) safeExportDlg->deleteLater();
+					self->m_isExporting.store(false);
+					self->m_exportCancelFlag.reset();
+				}, Qt::QueuedConnection);
+			}
+		}
 	});
 }
 
@@ -2597,7 +2640,8 @@ void MainWindow::onImportTasks()
 	(void)QtConcurrent::run([self, filePaths, repository, isArchiveTab,
 		safeImportDlg, safeImportLabel, safeImportLabelLine2,
 		safeImportLabelLine3, safeImportProgressBar, safeImportActionBtn, importCancelFlag, importDoneFlag]() mutable {
-	ShardManager::ThreadDbScope dbScope;
+		try {
+		ShardManager::ThreadDbScope dbScope;
 
 		
 		
@@ -2628,16 +2672,36 @@ void MainWindow::onImportTasks()
 				}, Qt::QueuedConnection);
 			}
 		}
-		QSet<QString> existingIds = repository->getAllTaskIds();
+		bool existingIdsOk = false;
+		QSet<QString> existingIds = repository->getAllTaskIds(&existingIdsOk);
 		QMetaObject::invokeMethod(safeImportProgressBar, [safeImportProgressBar]() {
 			if (!safeImportProgressBar) return;
 			safeImportProgressBar->setValue(180);
 		}, Qt::QueuedConnection);
-		QHash<QString, bool> existingArchiveStatus = repository->getAllTaskIdsWithArchiveStatus();
+		bool archiveStatusOk = false;
+		QHash<QString, bool> existingArchiveStatus = repository->getAllTaskIdsWithArchiveStatus(&archiveStatusOk);
 		QMetaObject::invokeMethod(safeImportProgressBar, [safeImportProgressBar]() {
 			if (!safeImportProgressBar) return;
 			safeImportProgressBar->setValue(250);
 		}, Qt::QueuedConnection);
+		if (!existingIdsOk || !archiveStatusOk) {
+			qWarning() << "Import: Existing task ID snapshot is incomplete; refusing to import";
+			if (self) {
+				QMetaObject::invokeMethod(self, [self, safeImportDlg, isArchiveTab]() {
+					if (!self) return;
+					if (self->m_listPanel) {
+						self->m_listPanel->addLogEntry(
+							MainWindow::tr("Import failed: existing task IDs could not be read safely."),
+							TaskListPanel::LogType::Error);
+						self->m_listPanel->setImportExportActive(false, !isArchiveTab);
+					}
+					if (safeImportDlg) safeImportDlg->deleteLater();
+					self->m_isImporting.store(false);
+					self->m_importCancelFlag.reset();
+				}, Qt::QueuedConnection);
+			}
+			return;
+		}
 		qDebug() << "Import: Phase 0 complete, existingIds count:" << existingIds.size()
 		         << "archive status count:" << existingArchiveStatus.size()
 		         << "thread:" << QThread::currentThreadId();
@@ -2980,9 +3044,30 @@ void MainWindow::onImportTasks()
 
 		{
 			auto& svm = SchemaVersionManager::instance();
-			svm.ensureVersionTable(importDb, SchemaVersionManager::DatabaseType::WorkShard);
-			if (!svm.checkAndUpgrade(importDb, SchemaVersionManager::DatabaseType::WorkShard)) {
-				qWarning() << "Import: Schema version check/upgrade failed";
+			if (!svm.ensureVersionTable(importDb, SchemaVersionManager::DatabaseType::WorkShard) ||
+				!svm.checkAndUpgrade(importDb, SchemaVersionManager::DatabaseType::WorkShard)) {
+				qWarning() << "Import: Schema version check/upgrade failed; aborting before any task write";
+				importDb = QSqlDatabase();
+				ShardManager::instance().releaseTemporaryConnection(importConnName);
+				QMetaObject::invokeMethod(self, [self, isArchiveTab, importDoneFlag, safeImportDlg, safeImportLabel]() {
+					if (!self) return;
+					self->m_isImporting.store(false);
+					if (self->m_listPanel) {
+						self->m_listPanel->setImportExportActive(false, !isArchiveTab);
+						self->m_listPanel->addLogEntry(
+							MainWindow::tr("Import failed: database schema check/upgrade failed"),
+							TaskListPanel::LogType::Error);
+					}
+					self->m_importCancelFlag.reset();
+					importDoneFlag->store(true);
+					if (safeImportLabel) safeImportLabel->setText(
+						MainWindow::tr("Import failed: database schema check/upgrade failed"));
+					if (safeImportDlg) {
+						safeImportDlg->close();
+						safeImportDlg->deleteLater();
+					}
+				}, Qt::QueuedConnection);
+				return;
 			}
 		}
 
@@ -3453,6 +3538,23 @@ void MainWindow::onImportTasks()
 				self->m_isImporting.store(false); if (self->m_listPanel) self->m_listPanel->setImportExportActive(false, !isArchiveTab);
 				self->m_importCancelFlag.reset();
 			}, Qt::QueuedConnection);
+		} catch (...) {
+			qCritical() << "Import: Unhandled worker exception";
+			if (self) {
+				QMetaObject::invokeMethod(self, [self, safeImportDlg, importDoneFlag, isArchiveTab]() {
+					if (!self) return;
+					importDoneFlag->store(true);
+					if (self->m_listPanel) {
+						self->m_listPanel->addLogEntry(MainWindow::tr("Import failed: unexpected worker error."),
+							TaskListPanel::LogType::Error);
+						self->m_listPanel->setImportExportActive(false, !isArchiveTab);
+					}
+					if (safeImportDlg) safeImportDlg->deleteLater();
+					self->m_isImporting.store(false);
+					self->m_importCancelFlag.reset();
+				}, Qt::QueuedConnection);
+			}
+		}
 	});
 }
 
@@ -3530,18 +3632,19 @@ TaskRecord MainWindow::deserializeTask(const QJsonObject& taskObj, const QString
 	task.isDeleted = taskObj["isDeleted"].toBool(false);
 	QString deletedAtStr = taskObj["deletedAt"].toString();
 	if (!deletedAtStr.isEmpty()) {
-		task.deletedAt = QDateTime::fromString(deletedAtStr, Qt::ISODate);
+		task.deletedAt = QDateTime::fromString(deletedAtStr, Qt::ISODateWithMs);
 	}
 
 	
 	task.isArchived = taskObj["isArchived"].toBool(false);
 	QString archivedAtStr = taskObj["archivedAt"].toString();
 	if (!archivedAtStr.isEmpty()) {
-		task.archivedAt = QDateTime::fromString(archivedAtStr, Qt::ISODate);
+		task.archivedAt = QDateTime::fromString(archivedAtStr, Qt::ISODateWithMs);
 	}
 	task.hasFileDetails = taskObj["hasFileDetails"].toBool(true);
 
-	task.copyDurationMs = qMax(0LL, taskObj["copyDurationMs"].toString().toLongLong());
+	task.copyDurationMs = qMax(0LL, taskObj["copyDurationMs"].isDouble()
+		? static_cast<qint64>(taskObj["copyDurationMs"].toDouble()) : taskObj["copyDurationMs"].toString().toLongLong());
 	task.avgSpeedMBps = qMax(0.0, taskObj["avgSpeedMBps"].toDouble());
 
 	
@@ -3590,6 +3693,63 @@ bool MainWindow::importSingleTaskDirect(
 	const int maxFileRecordsPerTask = 500000;
 	const int requestedFileRecordCount = fileRecordsArray.size();
 	const int actualFileRecordCount = qMin(requestedFileRecordCount, maxFileRecordsPerTask);
+	
+	
+	if (task.hasFileDetails && actualFileRecordCount == 0 && task.totalFiles > 0) {
+		qWarning() << "Import: hasFileDetails=true but fileRecords is empty/missing for task" << task.id
+		           << "with totalFiles=" << task.totalFiles << "- setting hasFileDetails=false";
+		task.hasFileDetails = false;
+	}
+	
+	
+	QSet<QString> exportedSubtaskIds;
+	bool hasPerDestinationRecords = false;
+	
+	
+	const QString fileRecordFormat = taskObj["fileRecordFormat"].toString();
+	const bool hasExplicitFormat = !fileRecordFormat.isEmpty();
+	hasPerDestinationRecords = hasExplicitFormat && fileRecordFormat == QLatin1String("perDestination");
+	
+	
+	
+	
+	auto normalizeSubtaskId = [](const QJsonValue& v, bool* ok) -> QString {
+		if (v.isString()) {
+			const QString s = v.toString();
+			if (s.isEmpty()) { *ok = true; return s; }
+			bool digitsOnly = true;
+			for (const QChar c : s) {
+				if (c < QLatin1Char('0') || c > QLatin1Char('9')) { digitsOnly = false; break; }
+			}
+			bool numOk = false;
+			const qlonglong n = s.toLongLong(&numOk);
+			if (digitsOnly && numOk && n >= 0) { *ok = true; return QString::number(n); }
+		} else if (v.isDouble()) {
+			const double d = v.toDouble();
+			if (d >= 0.0 && d <= 1000000.0 && std::floor(d) == d) {
+				*ok = true;
+				return QString::number(static_cast<qlonglong>(d));
+			}
+		}
+		*ok = false;
+		return QString();
+	};
+	auto isValidFileSubtaskId = [&task](const QString& id) -> bool {
+		if (id.isEmpty()) return true;
+		const int idx = id.toInt();
+		return idx >= 0 && idx < task.destinationPaths.size();
+	};
+	const int formatScanCount = hasExplicitFormat ? actualFileRecordCount : requestedFileRecordCount;
+	for (int i = 0; i < formatScanCount; ++i) {
+		bool sidOk = false;
+		const QString exportedSubtaskId = fileRecordsArray[i].isObject()
+			? normalizeSubtaskId(fileRecordsArray[i].toObject()["subtaskId"], &sidOk) : QString();
+		if (!sidOk || !isValidFileSubtaskId(exportedSubtaskId)) continue;
+		if (i < actualFileRecordCount) exportedSubtaskIds.insert(exportedSubtaskId);
+		if (!hasExplicitFormat && !exportedSubtaskId.isEmpty() && exportedSubtaskId != QLatin1String("0")) {
+			hasPerDestinationRecords = true;
+		}
+	}
 	if (requestedFileRecordCount > maxFileRecordsPerTask) {
 		const int droppedCount = requestedFileRecordCount - maxFileRecordsPerTask;
 		qWarning() << "Import: file records for task" << task.id << "truncated:"
@@ -3598,10 +3758,25 @@ bool MainWindow::importSingleTaskDirect(
 		
 		
 		
-		task.totalFiles = actualFileRecordCount * task.destinationPaths.size();
+		const int destinationCount = hasPerDestinationRecords ? 1 : task.destinationPaths.size();
+		task.totalFiles = actualFileRecordCount * destinationCount;
+		int retainedSuccess = 0;
+		int retainedFailed = 0;
+		int retainedSkipped = 0;
+		for (int i = 0; i < actualFileRecordCount; ++i) {
+			switch (safeFileStatus(fileRecordsArray[i].toObject()["status"].toInt())) {
+			case FileStatus::Completed: ++retainedSuccess; break;
+			case FileStatus::Failed: ++retainedFailed; break;
+			case FileStatus::Skipped: ++retainedSkipped; break;
+			default: break;
+			}
+		}
+		task.successFiles = retainedSuccess * destinationCount;
+		task.failedFiles = retainedFailed * destinationCount;
+		task.skippedFiles = retainedSkipped * destinationCount;
 		
 		
-		failedFileRecordCount += droppedCount * task.destinationPaths.size();
+		failedFileRecordCount += droppedCount * destinationCount;
 	}
 
 	if (!db.transaction()) {
@@ -3647,7 +3822,7 @@ bool MainWindow::importSingleTaskDirect(
 			INSERT INTO tasks (
 				id, name, source_path, destination_paths,
 				enable_copy_phase, checksum_algorithm, skip_identical_files, keep_source_dir_name,
-				parallel_copy, enable_notification,
+				parallel_copy, enable_notification, priority,
 				status, current_phase, progress,
 				total_files, success_files, failed_files, skipped_files,
 				total_bytes, copied_bytes,
@@ -3657,7 +3832,7 @@ bool MainWindow::importSingleTaskDirect(
 			) VALUES (
 				:id, :name, :source_path, :destination_paths,
 				:enable_copy_phase, :checksum_algorithm, :skip_identical_files, :keep_source_dir_name,
-				:parallel_copy, :enable_notification,
+				:parallel_copy, :enable_notification, :priority,
 				:status, :current_phase, :progress,
 				:total_files, :success_files, :failed_files, :skipped_files,
 				:total_bytes, :copied_bytes,
@@ -3678,6 +3853,7 @@ bool MainWindow::importSingleTaskDirect(
 		q.bindValue(":keep_source_dir_name", task.keepSourceDirName ? 1 : 0);
 		q.bindValue(":parallel_copy", task.parallelCopy ? 1 : 0);
 		q.bindValue(":enable_notification", task.enableNotification ? 1 : 0);
+		q.bindValue(":priority", task.priority);
 		q.bindValue(":status", static_cast<int>(task.status));
 		q.bindValue(":current_phase", static_cast<int>(task.currentPhase));
 		q.bindValue(":progress", task.progress);
@@ -3687,13 +3863,13 @@ bool MainWindow::importSingleTaskDirect(
 		q.bindValue(":skipped_files", task.skippedFiles);
 		q.bindValue(":total_bytes", task.totalBytes);
 		q.bindValue(":copied_bytes", task.copiedBytes);
-		q.bindValue(":created_at", task.createdAt.toString(Qt::ISODate));
+		q.bindValue(":created_at", task.createdAt.toString(Qt::ISODateWithMs));
 		q.bindValue(":started_at", task.startedAt.isValid() ? task.startedAt.toString(Qt::ISODateWithMs) : QVariant());
 		q.bindValue(":completed_at", task.completedAt.isValid() ? task.completedAt.toString(Qt::ISODateWithMs) : QVariant());
 		q.bindValue(":is_deleted", task.isDeleted ? 1 : 0);
-		q.bindValue(":deleted_at", task.deletedAt.isValid() ? task.deletedAt.toString(Qt::ISODate) : QVariant());
+		q.bindValue(":deleted_at", task.deletedAt.isValid() ? task.deletedAt.toString(Qt::ISODateWithMs) : QVariant());
 		q.bindValue(":is_archived", task.isArchived ? 1 : 0);
-		q.bindValue(":archived_at", task.archivedAt.isValid() ? task.archivedAt.toString(Qt::ISODate) : QVariant());
+		q.bindValue(":archived_at", task.archivedAt.isValid() ? task.archivedAt.toString(Qt::ISODateWithMs) : QVariant());
 		q.bindValue(":has_file_details", task.hasFileDetails ? 1 : 0);
 		q.bindValue(":copy_duration_ms", task.copyDurationMs);
 		q.bindValue(":avg_speed_mbps", task.avgSpeedMBps);
@@ -3728,14 +3904,31 @@ bool MainWindow::importSingleTaskDirect(
 				db.rollback();
 				return false;
 			}
+		if (!fileRecordsArray[fi].isObject()) {
+			failedFileRecordCount++;
+			taskFileRecordsFailed++;
+			continue;
+		}
 		QJsonObject frObj = fileRecordsArray[fi].toObject();
+		bool sidOk = false;
+		const QString subtaskIdStr = normalizeSubtaskId(frObj["subtaskId"], &sidOk);
+		if (!sidOk || !isValidFileSubtaskId(subtaskIdStr)) {
+			failedFileRecordCount++;
+			taskFileRecordsFailed++;
+			qWarning() << "Import: skipping file record with invalid/out-of-range subtaskId"
+			           << frObj["subtaskId"].toVariant() << "for task" << task.id;
+			continue;
+		}
 		fileQuery.bindValue(":task_id", task.id);
-		fileQuery.bindValue(":subtask_id", frObj["subtaskId"].toString());
+		fileQuery.bindValue(":subtask_id", subtaskIdStr.isEmpty() ? QVariant() : subtaskIdStr);
 		fileQuery.bindValue(":file_path", frObj["filePath"].toString());
 		fileQuery.bindValue(":file_name", frObj["fileName"].toString());
 		fileQuery.bindValue(":file_extension", frObj["fileExtension"].toString());
-		fileQuery.bindValue(":file_size", frObj["fileSize"].toString().toLongLong());
-		fileQuery.bindValue(":bytes_copied", frObj["bytesCopied"].toString().toLongLong());
+		
+		const QJsonValue fv = frObj["fileSize"];
+		const QJsonValue bv = frObj["bytesCopied"];
+		fileQuery.bindValue(":file_size", fv.isDouble() ? static_cast<qint64>(fv.toDouble()) : fv.toString().toLongLong());
+		fileQuery.bindValue(":bytes_copied", bv.isDouble() ? static_cast<qint64>(bv.toDouble()) : bv.toString().toLongLong());
 		fileQuery.bindValue(":progress", frObj["progress"].toDouble());
 		fileQuery.bindValue(":status", frObj["status"].toInt());
 		fileQuery.bindValue(":error_message", frObj["errorMessage"].toString());
@@ -3768,9 +3961,23 @@ bool MainWindow::importSingleTaskDirect(
 	
 	
 	
+	
+	
+	QSet<QString> subtaskCopiesNeeded;
+	
+	
+	if (!hasPerDestinationRecords) {
+		for (int di = 1; di < task.destinationPaths.size(); ++di) {
+			if (!exportedSubtaskIds.contains(QString::number(di))) {
+				subtaskCopiesNeeded.insert(QString::number(di));
+			}
+		}
+	}
 	int successfulSubtaskCopies = 0;
-	if (task.destinationPaths.size() > 1 && taskFileRecordsOk > 0) {
+	if (task.destinationPaths.size() > 1 && taskFileRecordsOk > 0 && !subtaskCopiesNeeded.isEmpty()) {
 		QSqlQuery copyQuery(db);
+		
+		
 		
 		
 		
@@ -3782,12 +3989,27 @@ bool MainWindow::importSingleTaskDirect(
 			)
 			SELECT task_id, :new_subtask_id, file_path, file_name, file_extension, file_size,
 			       bytes_copied, progress, status, error_message,
-			       checksum, checksum_type, checksum_date, :new_destination_path, created_date
+			       checksum, checksum_type, checksum_date,
+			       CASE
+			           WHEN destination_path IS NULL OR destination_path = '' THEN :new_destination_path
+			           WHEN substr(destination_path, 1, length(:primary_root) + 1) = :primary_root || '/'
+			               THEN :new_destination_path || substr(destination_path, length(:primary_root) + 1)
+			           WHEN substr(destination_path, 1, length(:primary_root) + 1) = :primary_root || '\'
+			               THEN :new_destination_path || substr(destination_path, length(:primary_root) + 1)
+			           WHEN destination_path = :primary_root THEN :new_destination_path
+			           ELSE :new_destination_path
+			       END,
+			       created_date
 			FROM file_records
 			WHERE task_id = :task_id AND (subtask_id IS NULL OR subtask_id = '' OR subtask_id = '0')
 		)");
 
+		QString primaryRoot = task.destinationPaths.value(0);
+		while (primaryRoot.size() > 1 && (primaryRoot.endsWith(QLatin1Char('/')) || primaryRoot.endsWith(QLatin1Char('\\')))) {
+			primaryRoot.chop(1);
+		}
 		for (int di = 1; di < task.destinationPaths.size(); ++di) {
+			if (!subtaskCopiesNeeded.contains(QString::number(di))) continue;
 			
 			
 			if (cancelFlag && cancelFlag->load()) {
@@ -3796,6 +4018,7 @@ bool MainWindow::importSingleTaskDirect(
 			}
 			copyQuery.bindValue(":new_subtask_id", QString::number(di));
 			copyQuery.bindValue(":new_destination_path", task.destinationPaths.value(di));
+			copyQuery.bindValue(":primary_root", primaryRoot);
 			copyQuery.bindValue(":task_id", task.id);
 			if (!copyQuery.exec()) {
 				
@@ -3806,13 +4029,19 @@ bool MainWindow::importSingleTaskDirect(
 				qWarning() << "Import: COPY file_records to subtask" << di << "failed for task:" << task.id
 				           << copyQuery.lastError().text();
 			} else {
-				successfulSubtaskCopies++;
+				
+				if (copyQuery.numRowsAffected() > 0) {
+					successfulSubtaskCopies++;
+				} else {
+					qWarning() << "Import: COPY file_records to subtask" << di << "inserted 0 rows for task" << task.id;
+				}
 			}
 		}
 	}
 
 	QJsonArray subTaskTimesArray = taskObj["subTaskTimeRecords"].toArray();
 
+	QSet<QString> insertedSubtaskTimeIds;
 	QSqlQuery subtaskQuery(db);
 	subtaskQuery.prepare(R"(
 		INSERT INTO subtask_time_records (
@@ -3832,18 +4061,49 @@ bool MainWindow::importSingleTaskDirect(
 			db.rollback();
 			return false;
 		}
+		
+		
+		if (!stVal.isObject()) {
+			failedSubTaskTimeCount++;
+			continue;
+		}
 		QJsonObject stObj = stVal.toObject();
-		subtaskQuery.bindValue(":task_id", task.id);
-		subtaskQuery.bindValue(":subtask_id", stObj["subTaskId"].toString());
+		QString stSubId = stObj["subTaskId"].toString();
+		bool stSubOk = false;
+		if (stObj["subTaskId"].isString()) {
+			bool numOk = false;
+			const int n = stSubId.toInt(&numOk);
+			if (!stSubId.isEmpty() && numOk && n >= 0 && n < task.destinationPaths.size()) {
+				stSubId = QString::number(n);
+				stSubOk = true;
+			}
+		}
 		QString startStr = stObj["startTime"].toString();
-		subtaskQuery.bindValue(":started_at", startStr.isEmpty() ? QVariant() : startStr);
 		QString endStr = stObj["endTime"].toString();
+		const bool startOk = startStr.isEmpty() || QDateTime::fromString(startStr, Qt::ISODateWithMs).isValid();
+		const bool endOk = endStr.isEmpty() || QDateTime::fromString(endStr, Qt::ISODateWithMs).isValid();
+		qint64 durationMs = 0;
+		bool durationOk = false;
+		if (stObj["durationMs"].isString()) durationMs = stObj["durationMs"].toString().toLongLong(&durationOk);
+		else if (stObj["durationMs"].isDouble()) { durationMs = static_cast<qint64>(stObj["durationMs"].toDouble()); durationOk = true; }
+		if (!stSubOk || !startOk || !endOk || !durationOk || durationMs < 0) {
+			failedSubTaskTimeCount++;
+			qWarning() << "Import: skipping invalid subtask_time_record for task" << task.id;
+			continue;
+		}
+		subtaskQuery.bindValue(":task_id", task.id);
+		subtaskQuery.bindValue(":subtask_id", stSubId);
+		subtaskQuery.bindValue(":started_at", startStr.isEmpty() ? QVariant() : startStr);
 		subtaskQuery.bindValue(":completed_at", endStr.isEmpty() ? QVariant() : endStr);
-		subtaskQuery.bindValue(":duration_ms", stObj["durationMs"].toString().toLongLong());
+		subtaskQuery.bindValue(":duration_ms", durationMs);
 		subtaskQuery.bindValue(":avg_speed_mbps", stObj["avgSpeedMBps"].toDouble());
 
 		if (subtaskQuery.exec()) {
-			subTaskTimeCount++;
+			
+			if (!insertedSubtaskTimeIds.contains(stSubId)) {
+				insertedSubtaskTimeIds.insert(stSubId);
+				subTaskTimeCount++;
+			}
 		} else {
 			failedSubTaskTimeCount++;
 			if (failedSubTaskTimeCount <= 10) {
@@ -3872,31 +4132,62 @@ bool MainWindow::importSingleTaskDirect(
 	
 	
 	const int destCount = task.destinationPaths.size();
-	const int actualTotalFiles = (destCount > 1 && taskFileRecordsOk > 0)
-		? taskFileRecordsOk * (1 + successfulSubtaskCopies)
-		: taskFileRecordsOk;
-	const bool copyIncomplete = (destCount > 1 && taskFileRecordsOk > 0
-		&& successfulSubtaskCopies != destCount - 1);
-	if ((taskFileRecordsFailed > 0 && taskFileRecordsOk > 0) || copyIncomplete) {
-		if (actualTotalFiles != task.totalFiles) {
-			QSqlQuery fixQ(db);
-			fixQ.prepare("UPDATE tasks SET total_files = ? WHERE id = ?");
-			fixQ.addBindValue(actualTotalFiles);
-			fixQ.addBindValue(task.id);
-			if (!fixQ.exec()) {
-				
-				
-				qWarning() << "Import: Failed to fix total_files for partially imported task, rolling back:" << task.id
-				           << fixQ.lastError().text();
-				db.rollback();
-				skippedCount++;
-				return false;
+	
+	
+	
+	int actualTotalFiles = taskFileRecordsOk;
+	
+	const int subtaskCopiesRequired = (destCount > 1 && taskFileRecordsOk > 0)
+		? subtaskCopiesNeeded.size() : 0;
+	const bool copyIncomplete = (subtaskCopiesRequired > 0
+		&& successfulSubtaskCopies != subtaskCopiesRequired);
+	
+	if (taskFileRecordsFailed > 0 || copyIncomplete || actualFileRecordCount > 0) {
+		
+		QSqlQuery recountQ(db);
+		recountQ.prepare("SELECT COUNT(*), "
+			"SUM(CASE WHEN status = 3 THEN 1 ELSE 0 END), "
+			"SUM(CASE WHEN status = 4 THEN 1 ELSE 0 END), "
+			"SUM(CASE WHEN status = 5 THEN 1 ELSE 0 END) "
+			"FROM file_records WHERE task_id = ?");
+		recountQ.addBindValue(task.id);
+		int actualCompleted = 0;
+		int actualFailed = 0;
+		int actualSkipped = 0;
+		if (recountQ.exec() && recountQ.next()) {
+			actualTotalFiles = recountQ.value(0).toInt();
+			actualCompleted = recountQ.value(1).toInt();
+			actualFailed = recountQ.value(2).toInt();
+			actualSkipped = recountQ.value(3).toInt();
+		} else {
+			
+			qWarning() << "Import: Failed to recount file records for partially imported task, rolling back:" << task.id
+			           << recountQ.lastError().text();
+			db.rollback();
+			skippedCount++;
+			return false;
+		}
+		QSqlQuery fixQ(db);
+		fixQ.prepare("UPDATE tasks SET total_files = ?, success_files = ?, failed_files = ?, "
+			"skipped_files = ? WHERE id = ?");
+		fixQ.addBindValue(actualTotalFiles);
+		fixQ.addBindValue(actualCompleted);
+		fixQ.addBindValue(actualFailed);
+		fixQ.addBindValue(actualSkipped);
+		fixQ.addBindValue(task.id);
+		if (!fixQ.exec()) {
+			
+			
+			qWarning() << "Import: Failed to fix counts for partially imported task, rolling back:" << task.id
+			           << fixQ.lastError().text();
+			db.rollback();
+			skippedCount++;
+			return false;
 			}
-			qWarning() << "Import: total_files fixed to" << actualTotalFiles
+			qWarning() << "Import: counts fixed to" << actualTotalFiles
 			           << "for partially imported task:" << task.id
 			           << "(" << taskFileRecordsFailed << "records failed,"
-			           << successfulSubtaskCopies << "of" << (destCount - 1) << "subtask copies ok)";
-		}
+			           << successfulSubtaskCopies << "of" << subtaskCopiesRequired << "subtask copies ok)";
 	}
 
 	if (!db.commit()) {
@@ -4060,8 +4351,26 @@ void MainWindow::updateDatabaseMenuActions()
 bool MainWindow::canOpenDatabaseOperation(const QString& title)
 {
 	if (isDatabaseOperationBlocked()) {
-		QMessageBox::information(this, title,
-			tr("A task is running. Please open this after the task completes."));
+		
+		
+		bool hasRunningOrScanning = false;
+		bool hasPaused = false;
+		if (m_taskManager) {
+			const auto tasks = m_taskManager->getTasks();
+			for (const auto& t : tasks) {
+				if (!t) continue;
+				const Task::Status st = t->getStatus();
+				if (st == Task::Status::Running || st == Task::Status::Scanning) hasRunningOrScanning = true;
+				else if (st == Task::Status::Paused) hasPaused = true;
+			}
+		}
+		QString msg = tr("A task is running. Please open this after the task completes.");
+		if (!hasRunningOrScanning && hasPaused) {
+			msg = tr("A task is paused and still holds open files. Please resume it to completion or stop/remove it before opening this.");
+		} else if (!hasRunningOrScanning && !hasPaused) {
+			msg = tr("A background operation or data import/export is in progress. Please open this after it completes.");
+		}
+		QMessageBox::information(this, title, msg);
 		return false;
 	}
 	return true;
@@ -4123,7 +4432,12 @@ void MainWindow::onShardDeleted()
 		ShardManager::ThreadDbScope dbScope;
 		if (!safeThis || !repoPtr || safeThis->m_shuttingDown.load()) return;
 
-		QList<TaskRecord> dbTasks = repoPtr->getRecentVisibleTasks();
+		bool queryOk = false;
+		QList<TaskRecord> dbTasks = repoPtr->getAllVisibleTasks(&queryOk);
+		if (!queryOk) {
+			qWarning() << "MainWindow: Skipping shard-deletion reconciliation because task query was incomplete";
+			return;
+		}
 
 		
 		
@@ -4377,11 +4691,13 @@ void MainWindow::onTaskCreated()
 	
 	connect(taskNameEdit, &QLineEdit::textChanged, [taskNameEdit]() {
 		const int MAX_WIDTH = 40;
-		const QString& text = taskNameEdit->text();
+		const QString text = taskNameEdit->text().trimmed();
 		int width = 0;
 		int truncatePos = -1;
 		for (int i = 0; i < text.length(); ++i) {
-			width += (text[i].unicode() > 0x7F) ? 2 : 1;
+			width += (text[i].isHighSurrogate() && i + 1 < text.length() && text[i + 1].isLowSurrogate()) ? 4
+					: (text[i].isLowSurrogate() && i > 0 && text[i - 1].isHighSurrogate()) ? 0
+					: ((text[i].unicode() > 0x7F) ? 2 : 1);
 			if (width > MAX_WIDTH) {
 				truncatePos = i;
 				break;
@@ -4689,13 +5005,12 @@ void MainWindow::onTaskCreated()
 			if (width > MAX_WIDTH) {
 				valid = false;
 			}
-#ifdef Q_OS_WIN
-			static const QRegularExpression illegalChars(R"([\\/:*?"<>|])");
-#else
-			static const QRegularExpression illegalChars(R"([/])");
-#endif
-			if (illegalChars.match(name).hasMatch()) {
-				valid = false;
+			for (const QChar ch : name) {
+				const ushort code = ch.unicode();
+				if (code == 0 || (code < 0x20 && code != 0x09)) {
+					valid = false;
+					break;
+				}
 			}
 		}
 		if (valid) {
@@ -4933,6 +5248,15 @@ void MainWindow::setupMenuBar()
 
 void MainWindow::setupConnections()
 {
+	connect(m_notificationService, &NotificationService::notificationFailed,
+		this, [this](const QString& type, const QString& error) {
+			if (type == QStringLiteral("email") && m_listPanel) {
+				m_listPanel->addLogEntry(
+					tr("Email notification failed: %1").arg(error),
+					TaskListPanel::LogType::Error);
+			}
+		});
+
 	
 	connect(m_configPanel, &TaskConfigPanel::createTaskRequested,
 		this, &MainWindow::onTaskCreated);
@@ -4940,7 +5264,7 @@ void MainWindow::setupConnections()
 	
 	
 	connect(m_configPanel, &TaskConfigPanel::warningMessageChanged,
-		[this](const QString& message) {
+		this, [this](const QString& message) {
 			if (!message.isEmpty() && m_listPanel) {
 				m_listPanel->addLogEntry(message, TaskListPanel::LogType::Warning);
 			}
@@ -4948,7 +5272,7 @@ void MainWindow::setupConnections()
 
 	
 	connect(m_taskManager, &TaskManager::taskDatabaseError,
-		[this](const QString& taskId, const QString& errorMsg) {
+		this, [this](const QString& taskId, const QString& errorMsg) {
 			Q_UNUSED(taskId)
 			if (m_listPanel) {
 				m_listPanel->addLogEntry(
@@ -4958,7 +5282,7 @@ void MainWindow::setupConnections()
 		});
 
 	connect(m_taskManager, &TaskManager::mhlSkippedDueToIncompatibleAlgorithm,
-		[this](const QString& algorithmName) {
+		this, [this](const QString& algorithmName) {
 			if (m_listPanel) {
 				m_listPanel->addLogEntry(
 					tr("MHL report skipped: %1 algorithm is not supported by ASC MHL v2.0 standard. "
@@ -4971,7 +5295,15 @@ void MainWindow::setupConnections()
 	
 	
 	connect(m_taskManager, &TaskManager::taskErrorOccurred,
-		[this](const QString& taskId, const QString& errorMsg) {
+		this, [this](const QString& taskId, const QString& errorMsg) {
+			
+			
+			if (m_taskManager) {
+				const auto task = m_taskManager->getTask(taskId);
+				if (task && task->lastErrorKind() == Task::ErrorKind::Scan) {
+					return;
+				}
+			}
 			if (m_listPanel) {
 				m_listPanel->addLogEntry(
 					tr("Report generation failed for task %1: %2").arg(taskId, errorMsg),
@@ -4982,8 +5314,21 @@ void MainWindow::setupConnections()
 			}
 		});
 
+	
+	
+	connect(m_taskManager, &TaskManager::taskStopTimedOut,
+		this, [this](const QString& taskId) {
+			const QString message = tr("Task %1 did not stop in time: a copy or scan worker is still running. The drive may still be in use.").arg(taskId);
+			if (m_listPanel) {
+				m_listPanel->addLogEntry(message, TaskListPanel::LogType::Error);
+			}
+			if (m_configPanel) {
+				m_configPanel->setInfoMessage(message, true);
+			}
+		});
+
 	connect(m_taskManager, &TaskManager::taskCompleted,
-		[this](const QString& taskId, bool success) {
+		this, [this](const QString& taskId, bool success) {
 			auto task = m_taskManager->getTask(taskId);
 			if (task) {
 				if (m_notificationService && task->getConfig().enableNotification) {
@@ -5032,7 +5377,7 @@ void MainWindow::setupConnections()
 
 	
 	connect(m_listPanel, &TaskListPanel::taskSelected,
-		[this](const QString& taskId) {
+		this, [this](const QString& taskId) {
 			auto task = m_taskManager->getTask(taskId);
 			if (task && m_configPanel) {
 				m_configPanel->setTaskConfig(task->getConfig());
@@ -5045,7 +5390,7 @@ void MainWindow::setupConnections()
 
 	
 	connect(m_listPanel, &TaskListPanel::taskRemovedByUser,
-		[this](const QString& taskName) {
+		this, [this](const QString& taskName) {
 			m_listPanel->addLogEntry(tr("Task '%1' has been removed.").arg(taskName), TaskListPanel::LogType::Info);
 		});
 
@@ -5059,7 +5404,7 @@ void MainWindow::setupConnections()
 
 	
 	connect(m_listPanel, &TaskListPanel::infoMessageRequested,
-		[this](const QString& message, bool isWarning) {
+		this, [this](const QString& message, bool isWarning) {
 			if (m_configPanel) {
 				m_configPanel->setInfoMessage(message, isWarning);
 			}
@@ -5075,16 +5420,33 @@ void MainWindow::setupConnections()
 	});
 
 	
+	
+	connect(m_taskManager, &TaskManager::taskAdded, this, [this](const QString&) {
+		if (m_statisticsQueryDialog) {
+			m_statisticsQueryDialog->invalidateCacheAndRefresh();
+		}
+	});
+
+	
+	
+	
+	connect(m_taskManager, &TaskManager::taskResultSaved, this, [this](const QString&) {
+		if (m_statisticsQueryDialog && m_statisticsQueryDialog->isVisible()) {
+			m_statisticsQueryDialog->reloadSelectionListKeepingSelection();
+		}
+	});
+
+	
 	connect(m_taskManager, &TaskManager::taskStarted,
-		[this](const QString&) { m_separator->setAnimating(true); });
+		this, [this](const QString&) { m_separator->setAnimating(true); });
 	connect(m_taskManager, &TaskManager::taskCompleted,
-		[this](const QString&, bool) {
+		this, [this](const QString&, bool) {
 			
 			if (!m_taskManager->getCurrentTask())
 				m_separator->setAnimating(false);
 		});
 	connect(m_taskManager, &TaskManager::taskStatusChanged,
-		[this](const QString&, Task::Status status) {
+		this, [this](const QString&, Task::Status status) {
 			if (status == Task::Status::Paused || status == Task::Status::Failed ||
 				status == Task::Status::Completed) {
 				if (!m_taskManager->getCurrentTask())
@@ -5218,23 +5580,52 @@ void MainWindow::saveSettings()
 		db.saveSettingInt("notification/smtpPort", notifyConfig.smtpPort);
 
 		QString oldUsername = db.loadSetting("notification/emailUsername", "");
-		if (!oldUsername.isEmpty() && oldUsername != notifyConfig.emailUsername) {
-			QString oldPassword = SecureStorage::instance().retrievePassword("DataClonePro_SMTP", oldUsername);
-			if (!oldPassword.isEmpty()) {
-				SecureStorage::instance().storePassword("DataClonePro_SMTP", notifyConfig.emailUsername, oldPassword);
-				SecureStorage::instance().deletePassword("DataClonePro_SMTP", oldUsername);
+		const bool usernameChanged = !oldUsername.isEmpty() && oldUsername != notifyConfig.emailUsername;
+		
+		
+		const bool usernameCleared = usernameChanged && notifyConfig.emailUsername.isEmpty();
+		bool passwordStored = false;
+		if (usernameCleared) {
+			if (SecureStorage::instance().deletePassword("DataClonePro_SMTP", oldUsername)) {
+				passwordStored = true;
+				m_smtpPasswordReadFailed = false;
+			} else {
+				qWarning() << "MainWindow: Failed to delete cleared SMTP credential:"
+				           << SecureStorage::instance().lastError();
 			}
-		}
-
-		db.saveSetting("notification/emailUsername", notifyConfig.emailUsername);
-		if (notifyConfig.emailPassword.isEmpty() && m_smtpPasswordReadFailed) {
+		} else if (notifyConfig.emailPassword.isEmpty() && m_smtpPasswordReadFailed) {
 			
 			
+			if (usernameChanged) {
+				QString oldPassword = SecureStorage::instance().retrievePassword("DataClonePro_SMTP", oldUsername);
+				if (!oldPassword.isEmpty()) {
+					passwordStored = SecureStorage::instance().storePassword(
+						"DataClonePro_SMTP", notifyConfig.emailUsername, oldPassword);
+				}
+			}
 			qWarning() << "MainWindow: Skip saving SMTP password because reading it failed:"
 			           << SecureStorage::instance().lastError();
 		} else {
-			SecureStorage::instance().storePassword("DataClonePro_SMTP", notifyConfig.emailUsername, notifyConfig.emailPassword);
+			passwordStored = SecureStorage::instance().storePassword(
+				"DataClonePro_SMTP", notifyConfig.emailUsername, notifyConfig.emailPassword);
 			m_smtpPasswordReadFailed = false;
+		}
+		bool usernameSaved = true;
+		if (usernameChanged && !passwordStored) {
+			
+			qWarning() << "MainWindow: SMTP credential migration failed; keeping old username:"
+			           << SecureStorage::instance().lastError();
+			db.saveSetting("notification/emailUsername", oldUsername);
+		} else {
+			usernameSaved = db.saveSetting("notification/emailUsername", notifyConfig.emailUsername);
+		}
+		
+		
+		if (passwordStored && usernameChanged && usernameSaved && !usernameCleared) {
+			if (!SecureStorage::instance().deletePassword("DataClonePro_SMTP", oldUsername)) {
+				qWarning() << "MainWindow: Failed to delete old SMTP credential after migration:"
+				           << SecureStorage::instance().lastError();
+			}
 		}
 		db.saveSetting("notification/recipientEmail", notifyConfig.recipientEmail);
 	}
@@ -5375,6 +5766,7 @@ void MainWindow::initializeDatabase(std::function<void(const QString&)> progress
 	
 	if (!shardOk && !dbOk) {
 		
+		m_startupFatalError = tr("Database initialization failed.");
 		qWarning() << "MainWindow: Both ShardManager and DatabaseManager failed to initialize. m_taskRepository will be NULL.";
 		return;
 	}
@@ -5424,13 +5816,13 @@ void MainWindow::initializeDatabase(std::function<void(const QString&)> progress
 
 	
 	connect(m_taskRepository, &TaskRepository::errorOccurred,
-		[this](const QString& error) {
+		this, [this](const QString& error) {
 			if (m_listPanel) m_listPanel->addLogEntry(tr("Database error: %1").arg(error), TaskListPanel::LogType::Error);
 		});
 
 	
 	connect(&dbManager, &DatabaseManager::connectionError,
-		[this](const QString& error) {
+		this, [this](const QString& error) {
 			if (m_listPanel) m_listPanel->addLogEntry(tr("Database error: %1").arg(error), TaskListPanel::LogType::Error);
 			statusBar()->showMessage(tr("Database error: %1").arg(error), 5000);
 		});
@@ -5448,10 +5840,12 @@ void MainWindow::loadHistoryTasks(std::function<void(const QString&)> progressCa
 	m_listPanel->setTaskRepository(m_taskRepository);
 
 	
+	
+	bool allShardsLoaded = true;
 	{
 		auto& sm = ShardManager::instance();
 		if (!sm.areArchiveShardsLoaded()) {
-			sm.loadArchiveShards();
+			allShardsLoaded = sm.loadArchiveShards();
 		}
 	}
 
@@ -5462,19 +5856,22 @@ void MainWindow::loadHistoryTasks(std::function<void(const QString&)> progressCa
 	QPointer<MainWindow> self = this;
 	TaskRepository* repo = m_taskRepository;
 
-	(void)QtConcurrent::run([self, repo, progressCallback]() {
+	(void)QtConcurrent::run([self, repo, progressCallback, allShardsLoaded]() {
 		ShardManager::ThreadDbScope dbScope;
 		if (!self || self->m_shuttingDown.load()) return;
 		int archivedCount = 0;
 		QList<TaskRecord> historyTasks = repo->getRecentVisibleTasksWithArchivedCount(&archivedCount);
 
-		QMetaObject::invokeMethod(self, [self, historyTasks, archivedCount, progressCallback]() {
+		QMetaObject::invokeMethod(self, [self, historyTasks, archivedCount, progressCallback, allShardsLoaded]() {
 			if (!self) return;
 
 			if (self->m_listPanel) self->m_listPanel->setArchivedTaskCount(archivedCount);
 
 			if (historyTasks.isEmpty() && archivedCount == 0) {
-				self->statusBar()->showMessage(MainWindow::tr("No history tasks found"), 3000);
+				QString message = allShardsLoaded
+					? MainWindow::tr("No history tasks found")
+					: MainWindow::tr("Some database shards could not be loaded; task counts are incomplete.");
+				self->statusBar()->showMessage(message, 5000);
 				return;
 			}
 
@@ -5589,6 +5986,8 @@ void MainWindow::loadHistoryTasks(std::function<void(const QString&)> progressCa
 									  record.skippedFiles, record.totalBytes, record.copiedBytes,
 									  record.startedAt, record.completedAt, record.avgSpeedMBps);
 				task->setHasFileDetails(record.hasFileDetails);
+				
+				task->setHistoryProgress(record.progress);
 
 				self->m_taskManager->addTask(task, true);
 				loadedCount++;
@@ -5596,11 +5995,20 @@ void MainWindow::loadHistoryTasks(std::function<void(const QString&)> progressCa
 
 			if (self->m_listPanel) self->m_listPanel->setBatchLoading(false);
 
-			QString message = MainWindow::tr("Loaded %1 recent task(s)").arg(loadedCount);
+			QString message = MainWindow::tr("Loaded %1 recent task(s)")
+				.arg(self->m_taskManager ? self->m_taskManager->getTaskCount() : loadedCount);
 			if (archivedCount > 0) {
 				message += MainWindow::tr(", %1 archived task(s) available").arg(archivedCount);
 			}
-			self->statusBar()->showMessage(message, 3000);
+			if (!allShardsLoaded) {
+				message += MainWindow::tr(" Warning: some database shards could not be loaded; counts are incomplete.");
+				if (self->m_listPanel) {
+					self->m_listPanel->addLogEntry(
+						MainWindow::tr("Some database shards could not be loaded. Workspace/archive counts may be incomplete; a later refresh will retry."),
+						TaskListPanel::LogType::Warning);
+				}
+			}
+			self->statusBar()->showMessage(message, allShardsLoaded ? 3000 : 8000);
 		}, Qt::QueuedConnection);
 	});
 }

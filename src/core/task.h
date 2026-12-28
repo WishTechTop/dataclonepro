@@ -8,6 +8,7 @@
 #define TASK_H
 
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QUuid>
 #include <QMap>
@@ -28,6 +29,9 @@ class Task : public QObject
 public:
     enum class Phase { Copy };
     enum class Status { Pending, Scanning, Running, Paused, Completed, Failed, Waiting };
+    
+    enum class ErrorKind : int { Other = 0, Scan = 1, Report = 2 };
+    ErrorKind lastErrorKind() const { return static_cast<ErrorKind>(m_lastErrorKind.load(std::memory_order_relaxed)); }
 
     static Phase safePhase(int value) {
         Q_UNUSED(value);
@@ -49,6 +53,12 @@ public:
         }
     }
     
+    static bool isActiveStatus(Status status) {
+        return status == Status::Pending || status == Status::Scanning ||
+               status == Status::Running || status == Status::Paused ||
+               status == Status::Waiting;
+    }
+
     explicit Task(const TaskConfig& config, QObject *parent = nullptr);
     
       
@@ -62,8 +72,15 @@ public:
     void resume();
     void stop();
     
+    void finishStopAfterWorker(bool hadRunningWorkers);
+    void markStopRequested();
+    void clearStopRequested();
     
-    void requestStopFromWorker();
+    
+    bool requestStopFromWorker(int copierTimeoutMs = 3000, int scanTimeoutMs = 5000);
+    
+    bool stopAndWait(int timeoutMs = 3000);
+    bool hasRunningWorkers() const;
     void cancelCopier();
     
     
@@ -130,6 +147,9 @@ public:
     
       
     Status getPreviousStatus() const;
+
+    
+    quint64 getExecutionGeneration() const { return m_copyGeneration; }
     
       
     void setTimeInfo(const QDateTime& startTime, const QDateTime& endTime, qint64 copyDurationMs = 0, double avgSpeedMBps = 0.0);
@@ -146,6 +166,9 @@ public:
                          const QDateTime& startedAt = QDateTime(),
                          const QDateTime& completedAt = QDateTime(),
                          double avgSpeedMBps = 0.0);
+
+    
+    void setHistoryProgress(double progress);
     
       
     void setHistorySubTaskTimeInfo(const QMap<QString, SubTaskTimeRecord>& subTaskTimeRecords, qint64 copyDurationMs = 0, double avgSpeedMBps = 0.0);
@@ -183,6 +206,7 @@ public:
 
 private:
     void startCopyPhase();
+    void stopInternal(bool waitForWorkers, bool hadRunningWorkers);
     void generateReports();
     
     
@@ -201,6 +225,8 @@ private:
     TaskResult m_result;
     
     std::unique_ptr<FileCopier> m_copier;
+    
+    QPointer<FileCopier> m_retiredCopier;
     
     
     TaskTimeInfo m_timeInfo;                                              
@@ -224,7 +250,16 @@ private:
     QAtomicInt m_scanSkipCompletion{0};                                   
     QFuture<void> m_scanFuture;                                           
     std::atomic<bool> m_scanCompleted{false};                             
+    std::atomic<bool> m_stopRequested{false};                             
     std::atomic<bool> m_shuttingDown{false};                              
+    quint64 m_copyGeneration = 0;                                         
+    bool m_completionEmitted = false;                                      
+    std::atomic<int> m_lastErrorKind{0};                                   
+
+    friend class TestTaskManager;
+    friend class TestTaskStateMatrix;
+    friend class TestMainWindowDeviceEvents;
+    friend class TestE2EUsageFlow;
 };
 
 #endif 

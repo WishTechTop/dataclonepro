@@ -240,6 +240,8 @@ void LogViewDialog::setupUI()
     setStyleSheet("QDialog { background-color: #1e1e1e; }");
 }
 
+static QString sanitizeLogContent(const QString& content);
+
 void LogViewDialog::addLogEntry(const QString& message, LogType type)
 {
     if (!m_logTable) return;
@@ -267,7 +269,8 @@ void LogViewDialog::addLogEntry(const QString& message, LogType type)
     entry.no = QString::number(m_logCounter);
     entry.date = now.toString("yyyy-MM-dd");
     entry.time = now.toString("HH:mm:ss");
-    entry.content = message;
+    
+    entry.content = sanitizeLogContent(message);
     entry.typeStr = typeStr;
     entry.type = type;
 
@@ -283,7 +286,7 @@ void LogViewDialog::addLogEntry(const QString& message, LogType type)
     m_pendingLogQueue.append(entry);
 
     
-    emit latestLogChanged(message, type);
+    emit latestLogChanged(entry.content, type);
 
     updateLogCountLabel();
 
@@ -404,7 +407,7 @@ void LogViewDialog::onClearLog()
         if (reply != QMessageBox::Yes) return;
 
         
-        flushPendingLogs();
+        if (!flushPendingLogs()) return;
 
         
         int pageOffset = m_currentPage * m_logsPerPage;
@@ -455,8 +458,7 @@ void LogViewDialog::onClearLog()
         if (reply != QMessageBox::Yes) return;
 
         
-        flushPendingLogs();
-        m_pendingLogQueue.clear();
+        if (!flushPendingLogs()) return;
 
         if (!clearLogsFromDb()) return;
 
@@ -519,7 +521,7 @@ void LogViewDialog::onSaveLog()
 			   << headerContent << "," << headerType << "\n";
 
 		auto escCsv = [](const QString& text) -> QString {
-			if (text.contains(',') || text.contains('"') || text.contains('\n')) {
+			if (text.contains(',') || text.contains('"') || text.contains('\n') || text.contains('\r')) {
 				QString t = text;
 				t.replace("\"", "\"\"");
 				return "\"" + t + "\"";
@@ -576,11 +578,16 @@ void LogViewDialog::closeEvent(QCloseEvent* event)
 {
 	m_shuttingDown.store(true, std::memory_order_release);
 	
-	if (m_logFlushTimer) {
-		m_logFlushTimer->stop();
-	}
+	
+	
 	flushPendingLogs();
 	event->accept();
+}
+
+LogViewDialog::~LogViewDialog()
+{
+	
+	flushPendingLogs();
 }
 
 void LogViewDialog::resizeEvent(QResizeEvent* event)
@@ -633,8 +640,9 @@ static QString sanitizeLogContent(const QString& content)
     
 
     
+    
     static QRegularExpression winPath(
-        QStringLiteral("[A-Za-z]:\\\\[^\\s,;:\"']+\\\\([^\\\\\\s,;:\"']+)"));
+        QStringLiteral("[A-Za-z]:[\\\\/](?:[^\\\\/\\s,;:\"']*[\\\\/])*([^\\\\/\\s,;:\"']+)"));
 
     
     static QRegularExpression macVolPath(
@@ -642,7 +650,7 @@ static QString sanitizeLogContent(const QString& content)
 
     
     static QRegularExpression unixPath(
-        QStringLiteral("(?:^|[^\\w])(/[^\\s,;:\"']+)+/([^/\\s,;:\"']+)"));
+        QStringLiteral("(?<![A-Za-z0-9_:.<>])(/[^\\s,;:\"']+)+/([^/\\s,;:\"']+)"));
 
     QString result = content;
 
@@ -690,18 +698,9 @@ void LogViewDialog::saveLogToDb(const LogEntry& entry)
     }
 }
 
-void LogViewDialog::flushPendingLogs()
+bool LogViewDialog::flushPendingLogs()
 {
-    if (m_pendingLogQueue.isEmpty()) return;
-
-    
-    static constexpr int MAX_QUEUE_SIZE = 5000;
-    if (m_pendingLogQueue.size() > MAX_QUEUE_SIZE) {
-        int dropped = m_pendingLogQueue.size() - MAX_QUEUE_SIZE;
-        qWarning() << "LogViewDialog: Log queue overflow (" << m_pendingLogQueue.size()
-                   << "), dropping" << dropped << "oldest entries";
-        m_pendingLogQueue = m_pendingLogQueue.mid(m_pendingLogQueue.size() - MAX_QUEUE_SIZE);
-    }
+    if (m_pendingLogQueue.isEmpty()) return true;
 
     
     if (m_pendingLogQueue.size() > 100) {
@@ -709,10 +708,30 @@ void LogViewDialog::flushPendingLogs()
                    << "entries on UI thread - potential UI freeze";
     }
 
+    
+    
+    
+    
+    static constexpr int MAX_QUEUE_SIZE = 5000;
+    const auto trimOverflow = [this]() {
+        const int overflow = m_pendingLogQueue.size() - MAX_QUEUE_SIZE;
+        if (overflow <= 0) return;
+        qWarning() << "LogViewDialog: Log queue overflow (" << m_pendingLogQueue.size()
+                   << "), dropping" << overflow << "oldest entries";
+        m_pendingLogQueue = m_pendingLogQueue.mid(overflow);
+        const int flushedCount = m_allLogs.size() - m_pendingLogQueue.size() - overflow;
+        if (flushedCount >= 0 && flushedCount + overflow <= m_allLogs.size()) {
+            m_allLogs.remove(flushedCount, overflow);
+            for (int i = flushedCount; i < m_allLogs.size(); ++i) {
+                m_allLogs[i].no = QString::number(i + 1);
+            }
+        }
+    };
+
     QSqlDatabase db = DatabaseManager::instance().getDatabase();
     if (!db.isOpen()) {
         qWarning() << "LogViewDialog::flushPendingLogs: Database is not open";
-        return;
+        return false;
     }
 
     
@@ -720,7 +739,7 @@ void LogViewDialog::flushPendingLogs()
     bool transactionStarted = db.transaction();
     if (!transactionStarted) {
         qWarning() << "LogViewDialog::flushPendingLogs: Failed to begin transaction, will retry next cycle";
-        return;  
+        return false;  
     }
 
     
@@ -749,15 +768,20 @@ void LogViewDialog::flushPendingLogs()
         
         
         m_pendingLogQueue = batch + m_pendingLogQueue;
-    } else {
-        
-        
-        if (!db.commit()) {
-            qWarning() << "LogViewDialog: Failed to commit log batch:" << db.lastError().text();
-            db.rollback();
-            m_pendingLogQueue = batch + m_pendingLogQueue;
-        }
+        trimOverflow();
+        return false;
     }
+
+    
+    
+    if (!db.commit()) {
+        qWarning() << "LogViewDialog: Failed to commit log batch:" << db.lastError().text();
+        db.rollback();
+        m_pendingLogQueue = batch + m_pendingLogQueue;
+        trimOverflow();
+        return false;
+    }
+    return true;
 }
 
 void LogViewDialog::loadLogsFromDb()
@@ -829,7 +853,7 @@ bool LogViewDialog::clearLogsFromDb()
 {
     QSqlDatabase db = DatabaseManager::instance().getDatabase();
     
-    if (!db.isOpen()) return true;
+    if (!db.isOpen()) return false;
 
     QSqlQuery query(db);
     if (!query.exec("DELETE FROM log_entries")) {
@@ -843,7 +867,7 @@ bool LogViewDialog::deleteLogsFromDb(const QList<int>& logIndices)
 {
     QSqlDatabase db = DatabaseManager::instance().getDatabase();
     
-    if (!db.isOpen()) return true;
+    if (!db.isOpen()) return false;
 
     QSqlQuery selectQuery(db);
     if (!selectQuery.exec("SELECT id FROM log_entries ORDER BY id DESC")) return false;
@@ -875,9 +899,9 @@ bool LogViewDialog::deleteLogsFromDb(const QList<int>& logIndices)
 
     if (idsToDelete.isEmpty()) return true;
 
-    bool transactionStarted = db.transaction();
-    if (!transactionStarted) {
+    if (!db.transaction()) {
         qWarning() << "LogViewDialog: Failed to begin transaction for batch delete";
+        return false;
     }
 
     constexpr int BATCH_SIZE = 500;
@@ -898,16 +922,14 @@ bool LogViewDialog::deleteLogsFromDb(const QList<int>& logIndices)
         }
     }
 
-    if (transactionStarted) {
-        if (hasError) {
+    if (hasError) {
+        db.rollback();
+    } else {
+        
+        if (!db.commit()) {
+            qWarning() << "LogViewDialog: Failed to commit log clear:" << db.lastError().text();
             db.rollback();
-        } else {
-            
-            if (!db.commit()) {
-                qWarning() << "LogViewDialog: Failed to commit log clear:" << db.lastError().text();
-                db.rollback();
-                hasError = true;
-            }
+            hasError = true;
         }
     }
     return !hasError;

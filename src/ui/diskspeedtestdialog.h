@@ -125,6 +125,9 @@ private:
     QString m_targetPath;
     int m_stressSizeGB;
     bool m_isRunning;
+    bool m_isStopping = false; 
+    bool m_pendingStartOnStop = false; 
+    bool m_closed = false;   
     int m_testCount;
     static constexpr int kDefaultMaxRounds = 10;  
 };

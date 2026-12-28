@@ -41,6 +41,22 @@ const QString ShardManager::SHARD_FILENAME_PREFIX = QStringLiteral("dataclonepro
 const QString ShardManager::SHARD_FILENAME_SUFFIX = QStringLiteral(".db");
 std::atomic<int> ShardManager::s_tempConnCounter{0};
 
+namespace {
+
+QRegularExpressionMatch matchShardFileName(const QString& fileName)
+{
+    static const QRegularExpression re(
+        QStringLiteral("^dataclonepro_work_(\\d{14})(?:_(\\d+))?\\.db$"));
+    return re.match(fileName);
+}
+
+int shardSequenceFromFileName(const QString& fileName)
+{
+    return matchShardFileName(fileName).captured(2).toInt();
+}
+
+} 
+
   
 QString ShardManager::normalizePath(const QString& path)
 {
@@ -340,6 +356,7 @@ void ShardManager::shutdown()
         m_registrySaveTimer = nullptr;
     }
 
+    
     
     {
         QMutexLocker poolLocker(&m_poolMutex);
@@ -1198,6 +1215,7 @@ void ShardManager::releaseTemporaryConnection(const QString& connectionName)
                             pc.db = db;
                             pc.dbPath = dbPath;
                             pc.returnedAt = QDateTime::currentDateTime();
+                            pc.creatingThread = QThread::currentThread();
                             pool.append(pc);
                             poolLocker.unlock();
                             qDebug() << "ShardManager: Returned connection to pool:" << connectionName
@@ -1259,21 +1277,40 @@ bool ShardManager::isCurrentThreadOutsideDbScope()
 
 void ShardManager::closeRequestedConnectionsForCurrentThread(bool includeAllOwned)
 {
-    QStringList toClose;
+    QStringList candidates;
     {
         QMutexLocker locker(&m_connTrackerMutex);
         const Qt::HANDLE tid = QThread::currentThreadId();
-        for (auto it = m_threadConnOwners.begin(); it != m_threadConnOwners.end(); ) {
-            const QString connName = it.key();
-            if (it.value() == tid && (includeAllOwned || m_closeRequestedConns.contains(connName))) {
-                toClose.append(connName);
-                m_connToPath.remove(connName);
-                m_threadConnLastAccess.remove(connName);
-                m_closeRequestedConns.remove(connName);
-                it = m_threadConnOwners.erase(it);
-            } else {
-                ++it;
+        for (auto it = m_threadConnOwners.constBegin(); it != m_threadConnOwners.constEnd(); ++it) {
+            if (it.value() == tid && (includeAllOwned || m_closeRequestedConns.contains(it.key()))) {
+                candidates.append(it.key());
             }
+        }
+    }
+
+    
+    
+    if (!candidates.isEmpty()) {
+        QMutexLocker poolLocker(&m_poolMutex);
+        auto poolIt = m_tempConnPool.find(QThread::currentThreadId());
+        if (poolIt != m_tempConnPool.end()) {
+            for (const auto& pooled : *poolIt) {
+                candidates.removeAll(pooled.db.connectionName());
+            }
+        }
+    }
+
+    QStringList toClose;
+    {
+        QMutexLocker locker(&m_connTrackerMutex);
+        for (const QString& connName : candidates) {
+            
+            if (!m_threadConnOwners.contains(connName)) continue;
+            toClose.append(connName);
+            m_connToPath.remove(connName);
+            m_threadConnLastAccess.remove(connName);
+            m_closeRequestedConns.remove(connName);
+            m_threadConnOwners.erase(m_threadConnOwners.find(connName));
         }
     }
     
@@ -1489,12 +1526,28 @@ bool ShardManager::createNewShard()
     }
 
     
-    QString fileName = generateShardFileName();
-    QString filePath = m_dbDir + "/" + fileName;
+    const QString baseFileName = generateShardFileName();
+    const QString baseName = QFileInfo(baseFileName).completeBaseName();
+    QString fileName = baseFileName;
+    QString filePath = QDir(m_dbDir).filePath(fileName);
+    auto candidateConflicts = [this](const QString& candidatePath) {
+        const QString normalizedCandidate = normalizePath(candidatePath);
+        if (QFileInfo::exists(normalizedCandidate)) return true;
+        return std::any_of(m_shards.cbegin(), m_shards.cend(),
+                           [&normalizedCandidate](const ShardInfo& shard) {
+                               return normalizePath(shard.filePath) == normalizedCandidate;
+                           });
+    };
+    for (int sequence = 1; candidateConflicts(filePath); ++sequence) {
+        fileName = QStringLiteral("%1_%2%3").arg(baseName).arg(sequence).arg(SHARD_FILENAME_SUFFIX);
+        filePath = QDir(m_dbDir).filePath(fileName);
+    }
+    const bool fileExistedBeforeOpen = QFileInfo::exists(filePath);
 
     ShardInfo info;
     info.filePath = filePath;
     info.createdAt = QDateTime::currentDateTime();
+    info.sequence = shardSequenceFromFileName(fileName);
     info.isActive = true;
     info.isLoaded = false;
     info.fileSize = 0;
@@ -1503,7 +1556,7 @@ bool ShardManager::createNewShard()
         qWarning() << "ShardManager: Failed to open new shard:" << filePath;
         locker.unlock();
         
-        if (QFile::exists(filePath)) {
+        if (!fileExistedBeforeOpen && QFile::exists(filePath)) {
             QFile::remove(filePath);
         }
         emit error(QString("Failed to create new shard: %1").arg(filePath));
@@ -1731,6 +1784,7 @@ int ShardManager::forceCloseAllForFile(const QString& normalizedPath, int* defer
         deferredConns = m_closeRequestedConns;
     }
 
+    
     
     
     QStringList pooledConnsToRemove;
@@ -1967,6 +2021,12 @@ void ShardManager::vacuumPendingShards()
         for (int i = 0; i < pathsToVacuum.size(); ++i) {
             if (!safeThis) break;
             const QString& path = pathsToVacuum[i];
+            
+            
+            if (!QFile::exists(path)) {
+                qWarning() << "ShardManager: Auto VACUUM skipped, shard file no longer exists:" << path;
+                continue;
+            }
             if (safeThis->m_shuttingDown.load() || safeThis->m_isDeletingShard.load()) {
                 
                 QMutexLocker locker(&safeThis->m_vacuumMutex);
@@ -2131,8 +2191,10 @@ bool ShardManager::deleteShardSync(const QString& filePath, QString* errorMsg)
         ~DeleteStateGuard() { if (!*committed && restore) restore(); }
     };
     const QString savedShardPath = shardFilePath;
+    
+    
     DeleteStateGuard stateGuard{
-        [safeThis, index, normalizedPath, savedShardPath]() {
+        [safeThis, normalizedPath, savedShardPath]() {
             if (!safeThis) return;
             
             safeThis->m_isDeletingShard.store(false);
@@ -2140,26 +2202,29 @@ bool ShardManager::deleteShardSync(const QString& filePath, QString* errorMsg)
             bool needReopen = false;
             {
                 QWriteLocker locker(&safeThis->m_rwlock);
-                if (index >= 0 && index < safeThis->m_shards.size() &&
-                    normalizePath(safeThis->m_shards[index].filePath) == normalizedPath) {
+                for (auto& shard : safeThis->m_shards) {
+                    if (normalizePath(shard.filePath) != normalizedPath) continue;
                     if (QFile::exists(savedShardPath)) {
                         
                         needReopen = true;
                     }
-                    safeThis->m_shards[index].isLoaded = false;
+                    shard.isLoaded = false;
                     safeThis->m_dbListCacheDirty = true;
+                    break;
                 }
             }
             
             
             if (needReopen) {
-                QMetaObject::invokeMethod(safeThis, [safeThis, index, normalizedPath, savedShardPath]() {
+                QMetaObject::invokeMethod(safeThis, [safeThis, normalizedPath, savedShardPath]() {
                     if (!safeThis) return;
                     QWriteLocker locker(&safeThis->m_rwlock);
-                    if (index >= 0 && index < safeThis->m_shards.size() &&
-                        normalizePath(safeThis->m_shards[index].filePath) == normalizedPath &&
-                        QFile::exists(savedShardPath)) {
-                        safeThis->openShard(safeThis->m_shards[index]);
+                    for (auto& shard : safeThis->m_shards) {
+                        if (normalizePath(shard.filePath) != normalizedPath) continue;
+                        if (QFile::exists(savedShardPath)) {
+                            safeThis->openShard(shard);
+                        }
+                        break;
                     }
                 }, Qt::QueuedConnection);
             }
@@ -2210,12 +2275,19 @@ bool ShardManager::deleteShardSync(const QString& filePath, QString* errorMsg)
     }
 
     
+    
     {
         QWriteLocker locker(&m_rwlock);
-        if (index < 0 || index >= m_shards.size() ||
-            normalizePath(m_shards[index].filePath) != normalizedPath) {
-            qWarning() << "ShardManager: deleteShard index invalidated after unlock, aborting";
-            setError(tr("Shard index changed during deletion, operation aborted"));
+        index = -1;
+        for (int i = 0; i < m_shards.size(); ++i) {
+            if (normalizePath(m_shards[i].filePath) == normalizedPath) {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0) {
+            qWarning() << "ShardManager::deleteShard: target shard disappeared from list, aborting" << filePath;
+            setError(tr("Shard file not found: %1").arg(filePath));
             m_isDeletingShard.store(false);
             { QMutexLocker locker(&m_deletingShardMutex); m_deletingShardPath.clear(); }
             return false;
@@ -2381,6 +2453,11 @@ bool ShardManager::deleteShardSync(const QString& filePath, QString* errorMsg)
             normalizePath(m_shards[index].filePath) == normalizedPath) {
             m_shards.removeAt(index);
             m_dbListCacheDirty = true;
+            
+            {
+                QMutexLocker locker(&m_vacuumMutex);
+                m_pendingVacuumShardPaths.removeAll(normalizedPath);
+            }
             if (index == m_activeShardIndex) {
                 
                 
@@ -2491,7 +2568,9 @@ bool ShardManager::loadArchiveShardsInternal()
         }
     }
 
-    m_archiveShardsLoaded = true;
+    
+    
+    m_archiveShardsLoaded = (failedCount == 0);
     m_dbListCacheDirty = true;
 
     qDebug() << "ShardManager: Unloaded shards loading completed."
@@ -2557,6 +2636,7 @@ bool ShardManager::scanShardFiles(const QString& dbDir)
 
         
         info.createdAt = parseTimestampFromFileName(fileInfo.fileName());
+        info.sequence = shardSequenceFromFileName(fileInfo.fileName());
 
         
         if (!info.createdAt.isValid()) {
@@ -2572,7 +2652,8 @@ bool ShardManager::scanShardFiles(const QString& dbDir)
     
     std::sort(m_shards.begin(), m_shards.end(),
               [](const ShardInfo& a, const ShardInfo& b) {
-                  return a.createdAt > b.createdAt;
+                  if (a.createdAt != b.createdAt) return a.createdAt > b.createdAt;
+                  return a.sequence > b.sequence;
               });
 
     
@@ -2585,7 +2666,8 @@ bool ShardManager::scanShardFiles(const QString& dbDir)
     }
 
     
-    m_archiveShardsLoaded = true;
+    m_archiveShardsLoaded = std::all_of(m_shards.cbegin(), m_shards.cend(),
+                                        [](const ShardInfo& shard) { return shard.isLoaded; });
 
     
     
@@ -3236,10 +3318,18 @@ void ShardManager::cleanupPooledConnections()
 
         QDateTime now = QDateTime::currentDateTime();
         QDateTime timeoutThreshold = now.addSecs(-POOL_CONN_TIMEOUT_MIN * 60);
+        QThread* currentThread = QThread::currentThread();
 
         for (auto it = m_tempConnPool.begin(); it != m_tempConnPool.end(); ) {
             auto& pool = it.value();
             for (int i = pool.size() - 1; i >= 0; --i) {
+                
+                
+                QThread* creatingThread = pool[i].creatingThread.data();
+                if (creatingThread && creatingThread != currentThread && creatingThread->isRunning()) {
+                    continue;
+                }
+
                 bool shouldRemove = false;
                 
                 if (pool[i].returnedAt < timeoutThreshold) {
@@ -3309,6 +3399,12 @@ void ShardManager::cleanupStaleThreadConnections()
                 it = m_threadConnOwners.erase(it);
                 m_connToPath.remove(connName);
                 m_threadConnLastAccess.remove(connName);
+                continue;
+            }
+
+            
+            if (m_threadDbScopeDepth.value(ownerThread, 0) > 0) {
+                ++it;
                 continue;
             }
 
@@ -3666,10 +3762,7 @@ QString ShardManager::generateShardFileName() const
 
 QDateTime ShardManager::parseTimestampFromFileName(const QString& fileName) const
 {
-    QRegularExpression re(
-        QStringLiteral("^dataclonepro_work_(\\d{14})\\.db$")
-    );
-    QRegularExpressionMatch match = re.match(fileName);
+    const QRegularExpressionMatch match = matchShardFileName(fileName);
     if (match.hasMatch()) {
         QDateTime dt = QDateTime::fromString(match.captured(1), "yyyyMMddHHmmss");
         if (dt.isValid()) {

@@ -5,6 +5,7 @@
 
 #include "reportgenerator.h"
 #include <QFile>
+#include <QSaveFile>
 #include <QTextStream>
 #include <QStringConverter>
 #include <QXmlStreamWriter>
@@ -42,117 +43,166 @@ void ReportGenerator::setTaskResult(const TaskResult& result)
 
 void ReportGenerator::generateHTML(const QString& outputPath)
 {
-    QFile file(outputPath);
+    QSaveFile file(outputPath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         emit errorOccurred(tr("Cannot create HTML file: %1").arg(outputPath));
         return;
     }
-    
+
     QTextStream out(&file);
     out.setEncoding(QStringConverter::Utf8);
     out << generateHTMLContent();
     out.flush();
-    
+
     if (out.status() != QTextStream::Ok || file.error() != QFile::NoError) {
-        QString error = tr("Failed to write HTML file: %1").arg(file.errorString());
-        file.close();
-        QFile::remove(outputPath);
-        emit errorOccurred(error);
+        emit errorOccurred(tr("Failed to write HTML file: %1").arg(file.errorString()));
         return;
     }
-    file.close();
-    
+    if (!file.commit()) {
+        emit errorOccurred(tr("Failed to write HTML file: %1").arg(file.errorString()));
+        return;
+    }
+
     emit reportGenerated("HTML", outputPath);
 }
 
 void ReportGenerator::generateMHL(const QString& outputPath)
 {
-    QFile file(outputPath);
+    QSaveFile file(outputPath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         emit errorOccurred(tr("Cannot create MHL file: %1").arg(outputPath));
         return;
     }
-    
+
     QTextStream out(&file);
     out.setEncoding(QStringConverter::Utf8);
     out << generateMHLContent();
     out.flush();
-    
+
     if (out.status() != QTextStream::Ok || file.error() != QFile::NoError) {
-        QString error = tr("Failed to write MHL file: %1").arg(file.errorString());
-        file.close();
-        QFile::remove(outputPath);
-        emit errorOccurred(error);
+        emit errorOccurred(tr("Failed to write MHL file: %1").arg(file.errorString()));
         return;
     }
-    file.close();
-    
+    if (!file.commit()) {
+        emit errorOccurred(tr("Failed to write MHL file: %1").arg(file.errorString()));
+        return;
+    }
+
     emit reportGenerated("MHL", outputPath);
+
+    
+    
+    int omitted = 0;
+    for (const auto& file : m_result.fileResults) {
+        if (file.checksum.isEmpty()) { omitted++; continue; }
+        const bool supported = m_result.checksumAlgorithm == ChecksumAlgorithm::MD5
+            || m_result.checksumAlgorithm == ChecksumAlgorithm::XXH64
+            || m_result.checksumAlgorithm == ChecksumAlgorithm::XXH3
+            || m_result.checksumAlgorithm == ChecksumAlgorithm::XXH128;
+        if (!supported) omitted++;
+    }
+    if (omitted > 0) {
+        qWarning() << "ReportGenerator: MHL omitted" << omitted << "file(s) without supported checksum";
+        emit errorOccurred(tr("MHL report generated, but %1 file(s) were omitted because they have no checksum compatible with MHL.").arg(omitted));
+    }
 }
 
 void ReportGenerator::generateChecksumTXT(const QString& outputPath)
 {
-    QFile file(outputPath);
+    QSaveFile file(outputPath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         emit errorOccurred(tr("Cannot create TXT file: %1").arg(outputPath));
         return;
     }
-    
+
     QTextStream out(&file);
     out.setEncoding(QStringConverter::Utf8);
     out << generateChecksumTXTContent();
     out.flush();
-    
+
     if (out.status() != QTextStream::Ok || file.error() != QFile::NoError) {
-        QString error = tr("Failed to write TXT file: %1").arg(file.errorString());
-        file.close();
-        QFile::remove(outputPath);
-        emit errorOccurred(error);
+        emit errorOccurred(tr("Failed to write TXT file: %1").arg(file.errorString()));
         return;
     }
-    file.close();
-    
+    if (!file.commit()) {
+        emit errorOccurred(tr("Failed to write TXT file: %1").arg(file.errorString()));
+        return;
+    }
+
     emit reportGenerated("TXT", outputPath);
 }
 
 TaskResult ReportGenerator::parseMHL(const QString& filePath)
 {
     TaskResult result;
-    
+    QDateTime creationDate;
+    int resultHashPriority = 0;
+    QMap<ChecksumAlgorithm, int> knownAlgoCounts;
+
     QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         return result;
     }
-    
+
     QXmlStreamReader xml(&file);
-    
+
     while (!xml.atEnd() && !xml.hasError()) {
         QXmlStreamReader::TokenType token = xml.readNext();
-        
+
         if (token == QXmlStreamReader::StartElement) {
             if (xml.name() == QString("hashlist")) {
                 
             } else if (xml.name() == QString("creatorinfo")) {
-                while (!(xml.tokenType() == QXmlStreamReader::EndElement && 
+                while (!(xml.tokenType() == QXmlStreamReader::EndElement &&
                          xml.name() == QString("creatorinfo"))) {
                     if (xml.atEnd() || xml.hasError()) break;
                     xml.readNext();
-                    
+
                     if (xml.tokenType() == QXmlStreamReader::StartElement) {
                         if (xml.name() == QString("creationdate")) {
-                            result.endTime = QDateTime::fromString(xml.readElementText(), Qt::ISODate);
+                            const QString creationDateText = xml.readElementText();
+                            creationDate = QDateTime::fromString(creationDateText, Qt::ISODateWithMs);
+                            if (!creationDate.isValid()) {
+                                creationDate = QDateTime::fromString(creationDateText, Qt::ISODate);
+                            }
                         }
                     }
                 }
             } else if (xml.name() == QString("hash")) {
                 FileResult fileResult;
                 int hashPriority = 0;
-                
-                while (!(xml.tokenType() == QXmlStreamReader::EndElement && 
+                ChecksumAlgorithm fileAlgorithm = ChecksumAlgorithm::XXH64;
+                bool fileAlgorithmKnown = false;
+                auto readHash = [&](int priority, ChecksumAlgorithm algorithm, bool algorithmKnown) {
+                    const QXmlStreamAttributes attrs = xml.attributes();
+                    const bool failed = attrs.value("action").compare(
+                        QStringLiteral("failed"), Qt::CaseInsensitive) == 0;
+                    const QString hashDateText = attrs.value("hashdate").toString();
+                    if (!hashDateText.isEmpty()) {
+                        QDateTime hashDate = QDateTime::fromString(hashDateText, Qt::ISODateWithMs);
+                        if (!hashDate.isValid()) {
+                            hashDate = QDateTime::fromString(hashDateText, Qt::ISODate);
+                        }
+                        if (hashDate.isValid() && (!result.endTime.isValid() || hashDate > result.endTime)) {
+                            result.endTime = hashDate;
+                        }
+                    }
+
+                    const QString checksum = xml.readElementText();
+                    if (hashPriority < priority) {
+                        fileResult.checksum = checksum;
+                        fileResult.verified = !failed;
+                        hashPriority = priority;
+                        fileAlgorithm = algorithm;
+                        fileAlgorithmKnown = algorithmKnown;
+                    }
+                };
+
+                while (!(xml.tokenType() == QXmlStreamReader::EndElement &&
                          xml.name() == QString("hash"))) {
                     if (xml.atEnd() || xml.hasError()) break;
                     xml.readNext();
-                    
+
                     if (xml.tokenType() == QXmlStreamReader::StartElement) {
                         if (xml.name() == QString("path")) {
                             QXmlStreamAttributes attrs = xml.attributes();
@@ -165,51 +215,34 @@ TaskResult ReportGenerator::parseMHL(const QString& filePath)
                         } else if (xml.name() == QString("size")) {
                             fileResult.size = xml.readElementText().toLongLong();
                         } else if (xml.name() == QString("xxh128")) {
-                            if (hashPriority < 7) {
-                                fileResult.checksum = xml.readElementText();
-                                fileResult.verified = true;
-                                hashPriority = 7;
-                            } else { xml.readElementText(); }
+                            readHash(7, ChecksumAlgorithm::XXH128, true);
                         } else if (xml.name() == QString("xxh3")) {
-                            if (hashPriority < 6) {
-                                fileResult.checksum = xml.readElementText();
-                                fileResult.verified = true;
-                                hashPriority = 6;
-                            } else { xml.readElementText(); }
+                            readHash(6, ChecksumAlgorithm::XXH3, true);
                         } else if (xml.name() == QString("xxh64") || xml.name() == QString("xxhash64be")) {
-                            if (hashPriority < 5) {
-                                fileResult.checksum = xml.readElementText();
-                                fileResult.verified = true;
-                                hashPriority = 5;
-                            } else { xml.readElementText(); }
+                            readHash(5, ChecksumAlgorithm::XXH64, true);
                         } else if (xml.name() == QString("md5")) {
-                            if (hashPriority < 4) {
-                                fileResult.checksum = xml.readElementText();
-                                fileResult.verified = true;
-                                hashPriority = 4;
-                            } else { xml.readElementText(); }
-                        } else if (xml.name() == QString("sha1")) {
-                            if (hashPriority < 3) {
-                                fileResult.checksum = xml.readElementText();
-                                fileResult.verified = true;
-                                hashPriority = 3;
-                            } else { xml.readElementText(); }
-                        } else if (xml.name() == QString("c4")) {
-                            if (hashPriority < 2) {
-                                fileResult.checksum = xml.readElementText();
-                                fileResult.verified = true;
-                                hashPriority = 2;
-                            } else { xml.readElementText(); }
+                            readHash(3, ChecksumAlgorithm::MD5, true);
                         } else if (xml.name() == QString("sha256")) {
-                            if (hashPriority < 1) {
-                                fileResult.checksum = xml.readElementText();
-                                fileResult.verified = true;
-                                hashPriority = 1;
-                            } else { xml.readElementText(); }
+                            readHash(4, ChecksumAlgorithm::SHA256, true);
+                        } else if (xml.name() == QString("sha1")) {
+                            
+                            readHash(2, ChecksumAlgorithm::FileSize, false);
+                        } else if (xml.name() == QString("c4")) {
+                            readHash(1, ChecksumAlgorithm::FileSize, false);
                         }
                     }
                 }
+
                 
+                
+                if (fileAlgorithmKnown) {
+                    knownAlgoCounts[fileAlgorithm]++;
+                    fileResult.checksumType = fileAlgorithm;
+                } else {
+                    
+                    fileResult.checksumType = static_cast<ChecksumAlgorithm>(-1);
+                }
+
                 result.fileResults.append(fileResult);
                 result.totalFiles++;
                 result.totalBytes += fileResult.size;
@@ -224,7 +257,30 @@ TaskResult ReportGenerator::parseMHL(const QString& filePath)
             }
         }
     }
+
+    if (!knownAlgoCounts.isEmpty()) {
+        int bestCount = -1;
+        ChecksumAlgorithm bestAlgo = ChecksumAlgorithm::XXH64;
+        for (auto it = knownAlgoCounts.constBegin(); it != knownAlgoCounts.constEnd(); ++it) {
+            if (it.value() > bestCount) { bestCount = it.value(); bestAlgo = it.key(); }
+        }
+        result.checksumAlgorithm = bestAlgo;
+    } else if (!result.fileResults.isEmpty()) {
+        
+        result.checksumAlgorithm = static_cast<ChecksumAlgorithm>(-1);
+    }
+
     
+    
+    
+    if (!result.endTime.isValid() || creationDate <= result.endTime) {
+        result.startTime = creationDate;
+    }
+    if (!result.endTime.isValid()) {
+        
+        result.endTime = creationDate;
+    }
+
     if (xml.hasError()) {
         qWarning() << "ReportGenerator: MHL parse error:" << xml.errorString()
                    << "at line" << xml.lineNumber() << "column" << xml.columnNumber();
@@ -234,6 +290,9 @@ TaskResult ReportGenerator::parseMHL(const QString& filePath)
         result.failedFiles = 0;
         result.totalBytes = 0;
         result.copiedBytes = 0;
+        result.startTime = QDateTime();
+        result.endTime = QDateTime();
+        result.checksumAlgorithm = TaskResult().checksumAlgorithm;
     }
 
     file.close();
@@ -260,6 +319,7 @@ QString ReportGenerator::generateHTMLContent()
     out << "    th { background: #73c991; color: white; }\n";
     out << "    .success { color: green; }\n";
     out << "    .failed { color: red; }\n";
+    out << "    .skipped { color: #8a6d3b; }\n";
     out << "  </style>\n";
     out << "</head>\n";
     out << "<body>\n";
@@ -301,8 +361,10 @@ QString ReportGenerator::generateHTMLContent()
         out << "      <td>" << file.fileName.toHtmlEscaped() << "</td>\n";
         out << "      <td>" << formatFileSize(file.size) << "</td>\n";
         out << "      <td>" << formatChecksumDisplay(file.checksum, m_result.checksumAlgorithm).toHtmlEscaped() << "</td>\n";
-        out << "      <td class=\"" << (file.verified ? "success" : "failed") << "\">";
-        out << (file.verified ? tr("Verified") : file.errorMessage.toHtmlEscaped()) << "</td>\n";
+        
+        const char* statusClass = file.skipped ? "skipped" : (file.verified ? "success" : "failed");
+        out << "      <td class=\"" << statusClass << "\">";
+        out << (file.skipped ? tr("Skipped") : (file.verified ? tr("Verified") : file.errorMessage.toHtmlEscaped())) << "</td>\n";
         out << "    </tr>\n";
     }
     
@@ -329,8 +391,9 @@ QString ReportGenerator::generateMHLContent()
     
     
     xml.writeStartElement("creatorinfo");
-    xml.writeTextElement("creationdate",
-        QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+    const QDateTime creationDate = m_result.startTime.isValid()
+        ? m_result.startTime : QDateTime::currentDateTime();
+    xml.writeTextElement("creationdate", creationDate.toUTC().toString(Qt::ISODateWithMs));
     xml.writeTextElement("hostname", QSysInfo::machineHostName());
     xml.writeStartElement("tool");
     xml.writeAttribute("version", "1.0.0");
@@ -371,9 +434,11 @@ QString ReportGenerator::generateMHLContent()
         
         
         xml.writeStartElement(hashType);
-        xml.writeAttribute("action", file.verified ? "verified" : "failed");
+        
+        
+        xml.writeAttribute("action", (file.verified || file.skipped) ? "verified" : "failed");
         if (m_result.endTime.isValid()) {
-            xml.writeAttribute("hashdate", m_result.endTime.toUTC().toString(Qt::ISODate));
+            xml.writeAttribute("hashdate", m_result.endTime.toUTC().toString(Qt::ISODateWithMs));
         }
         xml.writeCharacters(file.checksum);
         xml.writeEndElement(); 

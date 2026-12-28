@@ -62,6 +62,7 @@ private:
     double m_alpha;              
     double m_currentSpeedMBps;   
     double m_totalBytes;         
+    qint64 m_startBytesCopied;   
     qint64 m_startTimestamp;     
     qint64 m_lastTimestamp;      
     qint64 m_lastBytesCopied;    

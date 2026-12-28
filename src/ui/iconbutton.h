@@ -7,6 +7,7 @@
 #define ICONBUTTON_H
 
 #include <QPushButton>
+#include <QApplication>
 #include <QStyle>
 #include <QIcon>
 #include <QPixmap>
@@ -33,7 +34,8 @@ public:
         QPushButton* btn = new QPushButton(parent);
         btn->setFixedSize(size, size);
         btn->setToolTip(tooltip);
-        btn->setIcon(parent->style()->standardIcon(icon));
+        
+        btn->setIcon((parent ? parent->style() : QApplication::style())->standardIcon(icon));
         btn->setIconSize(QSize(iconSize, iconSize));
         applyStyle(btn);
         return btn;
@@ -48,7 +50,8 @@ public:
     {
         QPushButton* btn = new QPushButton(text, parent);
         btn->setToolTip(tooltip);
-        btn->setIcon(parent->style()->standardIcon(icon));
+        
+        btn->setIcon((parent ? parent->style() : QApplication::style())->standardIcon(icon));
         btn->setIconSize(QSize(iconSize, iconSize));
         applyStyleWithText(btn);
         return btn;

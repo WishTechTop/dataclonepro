@@ -9,6 +9,8 @@
 
 #include <QWidget>
 #include <QDate>
+#include <QList>
+#include <functional>
 
 class QDateEdit;
 class QLabel;
@@ -54,6 +56,8 @@ private:
     bool m_updating = false;
     QDate m_globalMinDate;
     QDate m_globalMaxDate;
+    
+    QList<std::function<void()>> m_calendarNavSyncers;
 };
 
 #endif 

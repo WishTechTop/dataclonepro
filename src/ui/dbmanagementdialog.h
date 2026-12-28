@@ -9,8 +9,10 @@
 
 #include <QDialog>
 #include <QSet>
+#include <QFuture>
 #include <functional>
 #include <atomic>
+#include <memory>
 
 class QTableWidget;
 class QPushButton;
@@ -28,6 +30,7 @@ class DbManagementDialog : public QDialog
 
 public:
     explicit DbManagementDialog(QWidget* parent = nullptr);
+    ~DbManagementDialog() override;
 
     void shutdown();
 
@@ -61,6 +64,8 @@ private:
     void goToPage(int page);
     void refreshTableView();
     QString formatFileSize(qint64 bytes) const;
+     
+    void updateDeleteBtnForSelection();
       
     void updateCompactBtnForSelection();
     
@@ -89,6 +94,7 @@ protected:
         QString latestDate;
         QSet<QString> workspaceTaskIds;   
         QSet<QString> archivedTaskIds;    
+        bool queryFailed = false;
     };
     ShardTaskStats queryShardTaskStats(const QString& filePath) const;
 
@@ -103,6 +109,7 @@ protected:
         QString timeSpan;
         bool isActive = false;
         bool isWriteTerminated = false;
+        bool queryFailed = false;
     };
 
     QTableWidget* m_shardTable = nullptr;
@@ -129,6 +136,9 @@ protected:
     bool m_verifying = false;
     bool m_deleting = false;
     std::atomic<bool> m_compacting{false};
+    QFuture<void> m_compactFuture;
+    std::shared_ptr<std::atomic<bool>> m_compactCancelRequested;
+    quint64 m_compactGeneration = 0;
     std::atomic<bool> m_shuttingDown{false};
     
     std::atomic<bool> m_refreshing{false};

@@ -96,14 +96,17 @@ public:
                        QHash<QString, Task::Status>* outTerminalStatusOps)
     {
         QMutexLocker locker(&m_mutex);
-        for (const Op& op : m_queue) {
+        auto collectOp = [&](const Op& op) {
             if (op.isResult) {
                 if (outResultOps) outResultOps->append(op.taskId);
             } else if (op.isTerminal && outTerminalStatusOps) {
                 outTerminalStatusOps->insert(op.taskId, op.statusForFallback);
             }
             
-        }
+        };
+        
+        if (m_active > 0) collectOp(m_activeOp);
+        for (const Op& op : m_queue) collectOp(op);
         m_queue.clear();
     }
 
@@ -126,18 +129,24 @@ public slots:
                 }
                 if (m_queue.isEmpty() && m_stop) return;
                 op = m_queue.takeFirst();
+                m_activeOp = op;
                 m_active++;
             }
-            {
+            try {
                 
                 
                 
                 ShardManager::ThreadDbScope dbScope( true);
                 op.exec();  
+            } catch (const std::exception& e) {
+                qWarning() << "DbWriteWorker: operation raised an exception:" << e.what();
+            } catch (...) {
+                qWarning() << "DbWriteWorker: operation raised an unknown exception";
             }
             {
                 QMutexLocker locker(&m_mutex);
                 m_active--;
+                m_activeOp = Op{};
             }
         }
     }
@@ -146,6 +155,7 @@ private:
     QMutex m_mutex;
     QWaitCondition m_cond;
     QList<Op> m_queue;
+    Op m_activeOp;      
     int m_active = 0;   
     bool m_stop = false;
 };
@@ -159,6 +169,12 @@ TaskManager::TaskManager(QObject *parent)
     m_zombieCheckTimer = new QTimer(this);
     m_zombieCheckTimer->setInterval(60000);
     connect(m_zombieCheckTimer, &QTimer::timeout, this, &TaskManager::checkZombieTasksRuntime);
+
+    
+    m_pendingDbRetryTimer = new QTimer(this);
+    m_pendingDbRetryTimer->setInterval(1000);
+    connect(m_pendingDbRetryTimer, &QTimer::timeout, this, &TaskManager::retryPendingDbSavesAsync);
+    m_pendingDbRetryTimer->start();
 
     
     m_dbWriteThread = new QThread();
@@ -273,6 +289,28 @@ void TaskManager::stopDbWriteQueue()
     }
 }
 
+void TaskManager::prepareShutdown()
+{
+    
+    
+    if (m_pendingDbRetryTimer) m_pendingDbRetryTimer->stop();
+    stopDbWriteQueue();
+    
+    
+    retryPendingDbSaves();
+
+    
+    
+    if (m_dbWriteWorker && !m_dbWriteWorker->waitForDrained(3000)) {
+        qWarning() << "TaskManager: active DB write did not finish within final shutdown wait";
+    }
+    retryPendingDbSaves();
+
+    
+    stopZombieCheckTimer();
+    m_shuttingDown.store(true);
+}
+
 void TaskManager::setTaskRepository(TaskRepository* repository)
 {
     m_repository = repository;
@@ -291,18 +329,33 @@ void TaskManager::addTask(std::shared_ptr<Task> task, bool skipDbSave)
     QMutexLocker locker(&m_mutex);
     
     
-    disconnect(task.get(), &Task::completed, this, &TaskManager::onTaskCompleted);
+    disconnect(task.get(), &Task::completed, this, nullptr);
     disconnect(task.get(), &Task::progressUpdated, this, &TaskManager::onTaskProgressUpdated);
-    disconnect(task.get(), &Task::statusChanged, this, &TaskManager::onTaskStatusChanged);
+    disconnect(task.get(), &Task::statusChanged, this, nullptr);
     disconnect(task.get(), &Task::mhlSkippedDueToIncompatibleAlgorithm, this, &TaskManager::mhlSkippedDueToIncompatibleAlgorithm);
     
     
     disconnect(task.get(), &Task::errorOccurred, this, nullptr);
     
     
-    connect(task.get(), &Task::completed, this, &TaskManager::onTaskCompleted, Qt::QueuedConnection);
+    
+    connect(task.get(), &Task::completed, this,
+            [this, safeTask = QPointer<Task>(task.get())](bool success) {
+        if (!safeTask) return;
+        const quint64 generation = safeTask->getExecutionGeneration();
+        QMetaObject::invokeMethod(this, [this, safeTask, success, generation]() {
+            if (safeTask) onTaskCompleted(safeTask.data(), success, generation);
+        }, Qt::QueuedConnection);
+    }, Qt::DirectConnection);
     connect(task.get(), &Task::progressUpdated, this, &TaskManager::onTaskProgressUpdated, Qt::QueuedConnection);
-    connect(task.get(), &Task::statusChanged, this, &TaskManager::onTaskStatusChanged, Qt::QueuedConnection);
+    connect(task.get(), &Task::statusChanged, this,
+            [this, safeTask = QPointer<Task>(task.get())](Task::Status status) {
+        if (!safeTask) return;
+        const quint64 generation = safeTask->getExecutionGeneration();
+        QMetaObject::invokeMethod(this, [this, safeTask, status, generation]() {
+            if (safeTask) onTaskStatusChanged(safeTask.data(), status, generation);
+        }, Qt::QueuedConnection);
+    }, Qt::DirectConnection);
     connect(task.get(), &Task::mhlSkippedDueToIncompatibleAlgorithm, this, &TaskManager::mhlSkippedDueToIncompatibleAlgorithm, Qt::QueuedConnection);
     
     
@@ -336,29 +389,55 @@ bool TaskManager::removeTask(const QString& taskId)
     
     std::shared_ptr<Task> heldTask;
     bool needStop = false;
-
-    
-    
-    std::shared_ptr<Task> flushTask;
     {
         QMutexLocker locker(&m_mutex);
         auto it = m_taskIndex.constFind(taskId);
-        if (it != m_taskIndex.constEnd()) {
-            const int idx = it.value();
-            if (idx >= 0 && idx < m_tasks.size()) {
-                const Task::Status st = m_tasks[idx]->getStatus();
-                if ((st == Task::Status::Completed || st == Task::Status::Failed) &&
-                    (m_pendingDbSaveTaskIds.contains(taskId) || m_pendingStatusUpdates.contains(taskId))) {
-                    flushTask = m_tasks[idx];
-                }
-            }
+        if (it == m_taskIndex.constEnd()) return false;
+        const int idx = it.value();
+        if (idx < 0 || idx >= m_tasks.size()) return false;
+
+        heldTask = m_tasks[idx];  
+        const Task::Status status = heldTask->getStatus();
+        
+        
+        const bool scanningWithoutWorker = status == Task::Status::Scanning && !heldTask->hasRunningWorkers();
+        if (status != Task::Status::Pending && status != Task::Status::Paused &&
+            status != Task::Status::Completed && status != Task::Status::Failed &&
+            status != Task::Status::Waiting && !scanningWithoutWorker) {
+            return false;
         }
+        
+        
+        needStop = (status == Task::Status::Paused)
+                || (status == Task::Status::Waiting && heldTask->hasRunningWorkers());
     }
-    if (flushTask && m_repository && m_repository->getTaskById(taskId).isValid()) {
-        if (!m_repository->updateTaskStatus(taskId, flushTask->getStatus())) {
+    
+    
+    
+    
+    
+    
+    if (needStop) {
+        heldTask->stop();
+    }
+
+    
+    
+    
+    
+    
+    const Task::Status finalStatus = heldTask->getStatus();
+    if ((finalStatus == Task::Status::Completed || finalStatus == Task::Status::Failed) && m_repository
+        && m_repository->getTaskById(taskId).isValid()) {
+        if (!m_repository->updateTaskStatus(taskId, finalStatus)) {
             qWarning() << "TaskManager: Failed to flush terminal status of removed task:" << taskId;
         }
-        if (!saveTaskResultToDatabaseInternal(flushTask.get(), true)) {
+        bool pendingSave = false;
+        {
+            QMutexLocker locker(&m_mutex);
+            pendingSave = m_pendingDbSaveTaskIds.contains(taskId) || m_pendingStatusUpdates.contains(taskId);
+        }
+        if (pendingSave && !saveTaskResultToDatabaseInternal(heldTask.get(), true)) {
             qWarning() << "TaskManager: Failed to flush result of removed task:" << taskId;
         }
     }
@@ -372,43 +451,23 @@ bool TaskManager::removeTask(const QString& taskId)
         int idx = it.value();
         if (idx < 0 || idx >= m_tasks.size()) return false;
 
-        Task::Status status = m_tasks[idx]->getStatus();
-        if (status == Task::Status::Pending ||
-            status == Task::Status::Paused ||
-            status == Task::Status::Completed ||
-            status == Task::Status::Failed ||
-            status == Task::Status::Waiting) {
-
-            heldTask = m_tasks[idx];  
-            needStop = (status == Task::Status::Paused);
-
-            if (m_currentTask && m_currentTask->getId() == taskId) {
-                m_currentTask.reset();
-            }
-
-            m_pendingDbSaveTaskIds.remove(taskId);
-            m_pendingStatusUpdates.remove(taskId);  
-            m_tasks.removeAt(idx);
-
-            QHash<QString, int> newIndex;
-            newIndex.reserve(m_taskIndex.size() - 1);
-            for (auto jt = m_taskIndex.constBegin(); jt != m_taskIndex.constEnd(); ++jt) {
-                if (jt.key() == taskId) continue;
-                int oldIdx = jt.value();
-                newIndex.insert(jt.key(), oldIdx > idx ? oldIdx - 1 : oldIdx);
-            }
-            m_taskIndex = std::move(newIndex);
-        } else {
-            return false;
+        if (m_currentTask && m_currentTask->getId() == taskId) {
+            m_currentTask.reset();
         }
-    }
 
-    
-    
-    
-    
-    if (heldTask && needStop) {
-        heldTask->stop();
+        m_pendingDbSaveTaskIds.remove(taskId);
+        m_pendingStatusUpdates.remove(taskId);  
+        m_failedRestartTaskIds.remove(taskId);
+        m_tasks.removeAt(idx);
+
+        QHash<QString, int> newIndex;
+        newIndex.reserve(m_taskIndex.size() - 1);
+        for (auto jt = m_taskIndex.constBegin(); jt != m_taskIndex.constEnd(); ++jt) {
+            if (jt.key() == taskId) continue;
+            int oldIdx = jt.value();
+            newIndex.insert(jt.key(), oldIdx > idx ? oldIdx - 1 : oldIdx);
+        }
+        m_taskIndex = std::move(newIndex);
     }
 
     
@@ -432,6 +491,7 @@ bool TaskManager::removeTask(const QString& taskId)
 
 void TaskManager::startTask(const QString& taskId)
 {
+    if (m_asyncStoppingTaskIds.contains(taskId)) return;
     QMutexLocker locker(&m_mutex);
     
     
@@ -469,6 +529,11 @@ void TaskManager::startTask(const QString& taskId)
     }
     
     m_currentTask = task;
+    if (status == Task::Status::Failed ||
+        (status == Task::Status::Waiting && task->getPreviousStatus() == Task::Status::Failed)) {
+        
+        m_failedRestartTaskIds.insert(taskId);
+    }
     locker.unlock();
 
     task->start();
@@ -477,10 +542,12 @@ void TaskManager::startTask(const QString& taskId)
     
     
     const bool startSucceeded = (task->getStatus() == Task::Status::Running ||
-                                 task->getStatus() == Task::Status::Scanning);
+                                 task->getStatus() == Task::Status::Scanning ||
+                                 task->getStatus() == Task::Status::Completed);
     if (!startSucceeded) {
         QMutexLocker relock(&m_mutex);
         m_currentTask.reset();
+        m_failedRestartTaskIds.remove(taskId);
         return;
     }
 
@@ -489,6 +556,7 @@ void TaskManager::startTask(const QString& taskId)
 
 void TaskManager::pauseTask(const QString& taskId)
 {
+    if (m_asyncStoppingTaskIds.contains(taskId)) return;
     auto task = findTask(taskId);
     if (task) {
         task->pause();
@@ -497,6 +565,7 @@ void TaskManager::pauseTask(const QString& taskId)
 
 void TaskManager::resumeTask(const QString& taskId)
 {
+    if (m_asyncStoppingTaskIds.contains(taskId)) return;
     QMutexLocker locker(&m_mutex);
 
     auto it = m_taskIndex.constFind(taskId);
@@ -511,7 +580,8 @@ void TaskManager::resumeTask(const QString& taskId)
     }
 
     if (m_currentTask && m_currentTask->getId() != taskId &&
-        m_currentTask->getStatus() == Task::Status::Running) {
+        (m_currentTask->getStatus() == Task::Status::Running ||
+         m_currentTask->getStatus() == Task::Status::Scanning)) {
         locker.unlock();
         emit taskAlreadyRunning(taskId);
         return;
@@ -521,14 +591,82 @@ void TaskManager::resumeTask(const QString& taskId)
     locker.unlock();
 
     task->resume();
+
+    
+    
+    
+    if (task->getStatus() == Task::Status::Pending) {
+        QMutexLocker relock(&m_mutex);
+        if (m_currentTask == task) {
+            m_currentTask.reset();
+        }
+    }
 }
 
 void TaskManager::stopTask(const QString& taskId)
 {
+    if (m_asyncStoppingTaskIds.contains(taskId)) return;
     auto task = findTask(taskId);
     if (task) {
         task->stop();
     }
+}
+
+void TaskManager::stopTaskAsync(const QString& taskId)
+{
+    if (m_asyncStoppingTaskIds.contains(taskId)) return;
+    auto task = findTask(taskId);
+    if (!task || !Task::isActiveStatus(task->getStatus())) return;
+
+    const Task::Status status = task->getStatus();
+    const bool hadRunningWorkers = task->hasRunningWorkers();
+    if ((status == Task::Status::Pending || status == Task::Status::Waiting) && !hadRunningWorkers) {
+        task->stop();
+        return;
+    }
+
+    m_asyncStoppingTaskIds.insert(taskId);
+    task->markStopRequested();
+    QPointer<TaskManager> self(this);
+    QtConcurrent::run([task]() {
+        return task->requestStopFromWorker();
+    }).then(this, [self, task, taskId, status, hadRunningWorkers](QFuture<bool> stopResult) {
+        if (!self) return;
+        self->m_asyncStoppingTaskIds.remove(taskId);
+        
+        if (self->getTask(taskId) == task) {
+            
+            
+            if (task->getStatus() == Task::Status::Pending && status != Task::Status::Pending) {
+                if (!task->hasRunningWorkers()) {
+                    task->clearStopRequested();
+                }
+                qDebug() << "TaskManager: Async stop cancelled by task reset:" << taskId;
+                return;
+            }
+            task->finishStopAfterWorker(hadRunningWorkers);
+            
+            
+            
+            if (!stopResult.result()) {
+                emit self->taskStopTimedOut(taskId);
+            }
+        }
+    });
+}
+
+bool TaskManager::stopTaskAndWait(const QString& taskId, int timeoutMs)
+{
+    auto task = findTask(taskId);
+    if (!task) return true;
+    
+    if (m_asyncStoppingTaskIds.contains(taskId)) return false;
+    if (!Task::isActiveStatus(task->getStatus()) && !task->hasRunningWorkers()) return true;
+
+    m_asyncStoppingTaskIds.insert(taskId);
+    const bool stopped = task->stopAndWait(timeoutMs);
+    m_asyncStoppingTaskIds.remove(taskId);
+    return stopped;
 }
 
 void TaskManager::stopAllTasks()
@@ -563,7 +701,19 @@ void TaskManager::stopAllTasks()
         auto status = task->getStatus();
         if (status == Task::Status::Waiting) {
             
-            task->setStatus(task->getPreviousStatus());
+            
+            
+            
+            if (task->getPreviousStatus() == Task::Status::Scanning && !task->hasRunningWorkers()) {
+                task->setStatus(Task::Status::Pending);
+            } else {
+                task->setStatus(task->getPreviousStatus());
+            }
+        }
+        
+        
+        else if (status == Task::Status::Paused && task != currentTaskCopy && task->hasRunningWorkers()) {
+            task->stop();
         }
         
     }
@@ -646,24 +796,54 @@ bool TaskManager::isProcessing() const
     return m_processing.loadAcquire() != 0;
 }
 
-void TaskManager::onTaskCompleted(bool success)
+void TaskManager::onTaskCompleted(Task* task, bool success, quint64 generation)
 {
     
     if (m_shuttingDown.load()) return;
-
-    Task* task = qobject_cast<Task*>(sender());
-    if (!task) {
-        return;
-    }
+    if (!task) return;
 
     QString taskId = task->getId();
     auto taskPtr = findTask(taskId);
-    if (!taskPtr) return;
+    if (!taskPtr || taskPtr.get() != task) {
+        
+        
+        QMutexLocker locker(&m_mutex);
+        if (m_currentTask && m_currentTask.get() == task) {
+            m_currentTask.reset();
+        }
+        qWarning() << "TaskManager: Completed task not found:" << taskId;
+        return;
+    }
+
+    if (generation != taskPtr->getExecutionGeneration()) {
+        qDebug() << "TaskManager: Ignoring completion from previous execution generation:" << taskId;
+        return;
+    }
+
+    const Task::Status liveStatus = taskPtr->getStatus();
+    
+    
+    if (!success && liveStatus == Task::Status::Pending) {
+        QMutexLocker locker(&m_mutex);
+        if (m_currentTask && m_currentTask.get() == task) {
+            m_currentTask.reset();
+        }
+        qDebug() << "TaskManager: Ignoring stale completion after task was reset to Pending:" << taskId;
+        return;
+    }
+    if ((success && liveStatus != Task::Status::Completed) ||
+        (!success && liveStatus != Task::Status::Failed)) {
+        qDebug() << "TaskManager: Ignoring completion inconsistent with live task status:" << taskId;
+        return;
+    }
 
     
     if (isPendingDbSave(taskId)) {
         saveTaskToDatabase(taskPtr);
-        if (m_repository && m_repository->getTaskById(taskId).isValid()) {
+        bool savedRecordQueryOk = false;
+        const TaskRecord savedRecord = m_repository
+            ? m_repository->getTaskById(taskId, &savedRecordQueryOk) : TaskRecord();
+        if (savedRecord.isValid()) {
             {
                 QMutexLocker locker(&m_mutex);
                 m_pendingDbSaveTaskIds.remove(taskId);
@@ -680,7 +860,7 @@ void TaskManager::onTaskCompleted(bool success)
                 if (currentStatus == Task::Status::Running) {
                     startedAt = taskPtr->getResult().startTime;
                 }
-                if (!m_repository->updateTaskStatus(taskId, currentStatus, startedAt) &&
+                if (!persistTaskStatus(m_repository, taskId, currentStatus, startedAt) &&
                     (currentStatus == Task::Status::Completed || currentStatus == Task::Status::Failed)) {
                     
                     QMutexLocker locker(&m_mutex);
@@ -689,7 +869,9 @@ void TaskManager::onTaskCompleted(bool success)
             }
         } else {
             
-            
+            if (!savedRecordQueryOk) {
+                qWarning() << "TaskManager: Cannot verify deferred task; keeping result save pending:" << taskId;
+            }
             qDebug() << "TaskManager: Task still pending-save, skipping result save:" << taskId;
             emit taskCompleted(taskId, success);
             
@@ -774,11 +956,44 @@ void TaskManager::onTaskProgressUpdated(double progress)
     }
 }
 
-void TaskManager::onTaskStatusChanged(Task::Status status)
+bool TaskManager::persistTaskStatus(TaskRepository* repository, const QString& taskId,
+                                    Task::Status status, const QDateTime& startedAt)
 {
-    Task* task = qobject_cast<Task*>(sender());
+    bool allowFailedRestart;
+    {
+        QMutexLocker locker(&m_mutex);
+        allowFailedRestart = m_failedRestartTaskIds.contains(taskId);
+    }
+    if (!repository->updateTaskStatus(taskId, status, startedAt, allowFailedRestart)) {
+        return false;
+    }
+    
+    if (status != Task::Status::Waiting && status != Task::Status::Scanning &&
+        status != Task::Status::Completed && status != Task::Status::Failed) {
+        QMutexLocker locker(&m_mutex);
+        m_failedRestartTaskIds.remove(taskId);
+    }
+    return true;
+}
+
+void TaskManager::onTaskStatusChanged(Task* task, Task::Status status, quint64 generation)
+{
     if (task) {
+        if (generation != task->getExecutionGeneration()) {
+            qDebug() << "TaskManager: Ignoring status from previous execution generation:" << task->getId();
+            return;
+        }
+        if ((status == Task::Status::Completed || status == Task::Status::Failed) &&
+            task->getStatus() != status) {
+            qDebug() << "TaskManager: Ignoring stale terminal status:" << task->getId();
+            return;
+        }
         QString taskId = task->getId();
+        if (status == Task::Status::Running && task->getPreviousStatus() == Task::Status::Failed) {
+            
+            QMutexLocker locker(&m_mutex);
+            m_failedRestartTaskIds.insert(taskId);
+        }
         emit taskStatusChanged(taskId, status);
 
         if (m_repository) {
@@ -826,11 +1041,16 @@ void TaskManager::onTaskStatusChanged(Task::Status status)
                 
                 
                 
-                QDateTime startedAt;
-                if (status == Task::Status::Running) {
-                    startedAt = task->getResult().startTime;
-                }
-                enqueueDbWrite(false, taskId, false, Task::Status::Pending,
+                        
+                        
+                        
+                        
+                        
+                        QDateTime startedAt;
+                        if (status == Task::Status::Running || status == Task::Status::Paused) {
+                            startedAt = task->getResult().startTime;
+                        }
+                        enqueueDbWrite(false, taskId, false, Task::Status::Pending,
                     [safeThis, taskId, status, repoPtr, startedAt]() {
                         if (!safeThis || safeThis->m_shuttingDown.load() || !repoPtr) return;
                         
@@ -839,7 +1059,10 @@ void TaskManager::onTaskStatusChanged(Task::Status status)
                             if (!liveTask) return;
                             if (liveTask->getStatus() != status) return;
                         }
-                        if (!repoPtr->updateTaskStatus(taskId, status, startedAt)) {
+                        if (status == Task::Status::Paused && startedAt.isValid()) {
+                            safeThis->persistTaskStatus(repoPtr, taskId, Task::Status::Running, startedAt);
+                        }
+                        if (!safeThis->persistTaskStatus(repoPtr, taskId, status, startedAt)) {
                             
                             qWarning() << "TaskManager: Failed to update task status (queued writer):" << taskId;
                             emit safeThis->taskDatabaseError(taskId, tr("Failed to update task status in database"));
@@ -1049,6 +1272,20 @@ bool TaskManager::isPendingDbSave(const QString& taskId) const
     return m_pendingDbSaveTaskIds.contains(taskId);
 }
 
+void TaskManager::retryPendingDbSavesAsync()
+{
+    if (m_shuttingDown.load() || !m_dbWriteWorker || !m_dbWriteAccepting.load()) return;
+    if (!m_pendingDbRetryQueued.testAndSetAcquire(0, 1)) return;
+
+    QPointer<TaskManager> safeThis = this;
+    m_dbWriteWorker->enqueue(false, QString(), false, Task::Status::Pending,
+        [safeThis]() {
+            if (!safeThis) return;
+            safeThis->retryPendingDbSaves();
+            safeThis->m_pendingDbRetryQueued.storeRelease(0);
+        });
+}
+
 void TaskManager::retryPendingDbSaves()
 {
     
@@ -1061,8 +1298,13 @@ void TaskManager::retryPendingDbSaves()
         if (!m_repository) break;
 
         
-        TaskRecord rec = m_repository->getTaskById(it.key());
+        bool queryOk = false;
+        TaskRecord rec = m_repository->getTaskById(it.key(), &queryOk);
         if (!rec.isValid()) {
+            if (!queryOk) {
+                qWarning() << "TaskManager: Cannot verify pending terminal-status task; keeping for retry:" << it.key();
+                continue;
+            }
             qWarning() << "TaskManager: Pending terminal-status task no longer exists in DB, dropping:" << it.key();
             QMutexLocker locker(&m_mutex);
             m_pendingStatusUpdates.remove(it.key());
@@ -1143,7 +1385,7 @@ void TaskManager::retryPendingDbSaves()
                 if (currentStatus == Task::Status::Running) {
                     startedAt = task->getResult().startTime;
                 }
-                if (!m_repository->updateTaskStatus(taskId, currentStatus, startedAt) &&
+                if (!persistTaskStatus(m_repository, taskId, currentStatus, startedAt) &&
                     (currentStatus == Task::Status::Completed || currentStatus == Task::Status::Failed)) {
                     QMutexLocker locker(&m_mutex);
                     m_pendingStatusUpdates.insert(taskId, currentStatus);
@@ -1169,10 +1411,16 @@ void TaskManager::retryPendingDbSaves()
                             m_pendingDbSaveTaskIds.insert(taskId);
                         }
                     }
+                    
+                    
                     QPointer<TaskManager> safeThis = this;
-                    QMetaObject::invokeMethod(safeThis, [safeThis]() {
+                    QMetaObject::invokeMethod(safeThis, [safeThis, task]() {
                         if (!safeThis || safeThis->m_shuttingDown.load()) return;
-                        safeThis->retryPendingDbSaves();
+                        const bool accepted = safeThis->saveTaskResultToDatabaseInternal(task.get(), false);
+                        if (accepted) {
+                            QMutexLocker locker(&safeThis->m_mutex);
+                            safeThis->m_pendingDbSaveTaskIds.remove(task->getId());
+                        }
                     }, Qt::QueuedConnection);
                 }
             }
@@ -1213,6 +1461,8 @@ bool TaskManager::saveTaskResultToDatabaseInternal(Task* task, bool sync)
 
     
     QString taskId = task->getId();
+    
+    const quint64 generation = task->getExecutionGeneration();
     TaskResult result = task->getResult();
     qint64 copyDurationMs = task->getTimeInfo().actualDurationMs;
     
@@ -1325,6 +1575,18 @@ bool TaskManager::saveTaskResultToDatabaseInternal(Task* task, bool sync)
                 }
             }
 
+            
+            
+            if (!hasError) {
+                QSqlQuery delTimeQ(db);
+                delTimeQ.prepare("DELETE FROM subtask_time_records WHERE task_id = :id");
+                delTimeQ.bindValue(":id", taskId);
+                if (!delTimeQ.exec()) {
+                    qWarning() << "TaskManager: Failed to delete old subtask time records:" << taskId << delTimeQ.lastError().text();
+                    hasError = true;
+                }
+            }
+
             if (!hasError) {
                 for (auto it = subTaskRecords.constBegin(); it != subTaskRecords.constEnd(); ++it) {
                     const SubTaskTimeRecord& rec = it.value();
@@ -1358,7 +1620,10 @@ bool TaskManager::saveTaskResultToDatabaseInternal(Task* task, bool sync)
             
             
             
-            if (!hasError && !fileRecords.isEmpty() && taskHasFileDetails) {
+            
+            
+            
+            if (!hasError) {
                 QSqlQuery delQ(db);
                 delQ.prepare("DELETE FROM file_records WHERE task_id = :id");
                 delQ.bindValue(":id", taskId);
@@ -1366,7 +1631,9 @@ bool TaskManager::saveTaskResultToDatabaseInternal(Task* task, bool sync)
                     qWarning() << "TaskManager: Failed to delete old file records:" << taskId << delQ.lastError().text();
                     hasError = true;
                 }
+            }
 
+            if (!hasError && taskHasFileDetails) {
                 if (!hasError) {
                     QSqlQuery q(db);
                     q.prepare(R"(
@@ -1450,8 +1717,14 @@ bool TaskManager::saveTaskResultToDatabaseInternal(Task* task, bool sync)
         
         
         enqueueDbWrite(true, taskId, false, Task::Status::Pending,
-            [safeThis, doSave, taskId]() {
+            [safeThis, doSave, taskId, generation]() {
                 if (!safeThis || safeThis->m_shuttingDown.load()) return;
+                
+                
+                {
+                    auto liveTask = safeThis->findTask(taskId);
+                    if (liveTask && liveTask->getExecutionGeneration() != generation) return;
+                }
                 bool success = doSave();
                 if (!safeThis || safeThis->m_shuttingDown.load()) return;
                 if (success) {

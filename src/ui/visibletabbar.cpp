@@ -4,6 +4,9 @@
 #include <QStyleOptionTab>
 #include <QStylePainter>
 
+
+
+
 VisibleTabBar::VisibleTabBar(QWidget* parent)
     : QTabBar(parent)
 {
@@ -12,21 +15,16 @@ VisibleTabBar::VisibleTabBar(QWidget* parent)
 void VisibleTabBar::setTabVisible(int index, bool visible)
 {
     if (index < 0 || index >= count()) return;
+    if (QTabBar::isTabVisible(index) == visible) return;
 
-    bool wasHidden = m_hiddenTabs.contains(index);
-    if (visible && wasHidden) {
-        m_hiddenTabs.remove(index);
-        update();
-    } else if (!visible && !wasHidden) {
-        m_hiddenTabs.insert(index);
-        update();
-    }
+    QTabBar::setTabVisible(index, visible);
+    update();
 }
 
 bool VisibleTabBar::isTabVisible(int index) const
 {
     if (index < 0 || index >= count()) return false;
-    return !m_hiddenTabs.contains(index);
+    return QTabBar::isTabVisible(index);
 }
 
 void VisibleTabBar::paintEvent(QPaintEvent* event)
@@ -36,7 +34,7 @@ void VisibleTabBar::paintEvent(QPaintEvent* event)
     QStylePainter painter(this);
 
     for (int i = 0; i < count(); ++i) {
-        if (m_hiddenTabs.contains(i)) continue;
+        if (!QTabBar::isTabVisible(i)) continue;
 
         QStyleOptionTab opt;
         initStyleOption(&opt, i);
@@ -46,7 +44,7 @@ void VisibleTabBar::paintEvent(QPaintEvent* event)
 
 QSize VisibleTabBar::tabSizeHint(int index) const
 {
-    if (m_hiddenTabs.contains(index)) {
+    if (!QTabBar::isTabVisible(index)) {
         return QSize(0, 0);
     }
     return QTabBar::tabSizeHint(index);
@@ -54,7 +52,7 @@ QSize VisibleTabBar::tabSizeHint(int index) const
 
 QSize VisibleTabBar::minimumTabSizeHint(int index) const
 {
-    if (m_hiddenTabs.contains(index)) {
+    if (!QTabBar::isTabVisible(index)) {
         return QSize(0, 0);
     }
     return QTabBar::minimumTabSizeHint(index);
@@ -62,7 +60,7 @@ QSize VisibleTabBar::minimumTabSizeHint(int index) const
 
 QRect VisibleTabBar::tabRect(int index) const
 {
-    if (m_hiddenTabs.contains(index)) {
+    if (!QTabBar::isTabVisible(index)) {
         return QRect();
     }
     return QTabBar::tabRect(index);
@@ -73,7 +71,7 @@ void VisibleTabBar::mousePressEvent(QMouseEvent* event)
     
     int clickedIndex = -1;
     for (int i = 0; i < count(); ++i) {
-        if (m_hiddenTabs.contains(i)) continue;
+        if (!QTabBar::isTabVisible(i)) continue;
         QRect tabRect = this->tabRect(i);
         if (tabRect.contains(event->pos())) {
             clickedIndex = i;
@@ -93,7 +91,7 @@ void VisibleTabBar::mouseReleaseEvent(QMouseEvent* event)
 {
     int clickedIndex = -1;
     for (int i = 0; i < count(); ++i) {
-        if (m_hiddenTabs.contains(i)) continue;
+        if (!QTabBar::isTabVisible(i)) continue;
         QRect tabRect = this->tabRect(i);
         if (tabRect.contains(event->pos())) {
             clickedIndex = i;

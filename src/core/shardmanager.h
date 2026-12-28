@@ -15,6 +15,7 @@
 #include <QReadWriteLock>
 #include <QMutex>
 #include <QPointer>
+#include <QThread>
 #include <QTimer>
 #include <QFuture>
 #include <atomic>
@@ -42,6 +43,7 @@ public:
         QString filePath;        
         QString connectionName;  
         QDateTime createdAt;     
+        int sequence = 0;        
         qint64 fileSize = 0;    
         bool isActive = false;   
         bool isLoaded = false;   
@@ -235,6 +237,8 @@ signals:
     void shutdownWarning();
 
 private:
+    friend class TestShardManager;
+
     explicit ShardManager(QObject* parent = nullptr);
     ~ShardManager();
 
@@ -323,9 +327,10 @@ private:
 
     
     struct PooledConnection {
-        QSqlDatabase db;          
-        QString dbPath;           
-        QDateTime returnedAt;     
+        QSqlDatabase db;                  
+        QString dbPath;                   
+        QDateTime returnedAt;             
+        QPointer<QThread> creatingThread; 
     };
     QHash<Qt::HANDLE, QList<PooledConnection>> m_tempConnPool; 
     QMutex m_poolMutex;           

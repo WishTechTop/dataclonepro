@@ -162,7 +162,9 @@ struct FileResult {
 	QString destinationPath;
 	qint64 size = 0;
 	QString checksum;
+	ChecksumAlgorithm checksumType = ChecksumAlgorithm::XXH64;
 	bool verified = false;
+	bool skipped = false;   
 	QString errorMessage;
 };
 

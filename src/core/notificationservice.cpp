@@ -48,11 +48,15 @@ void NotificationService::sendEmail(const QString& subject, const QString& body)
     }
     
     static const int MAX_QUEUE_SIZE = 100;
-    while (m_emailQueue.size() >= MAX_QUEUE_SIZE) {
-        m_emailQueue.dequeue();
-        qWarning() << "NotificationService: Email queue full, discarding oldest email";
+    if (m_emailQueue.size() >= MAX_QUEUE_SIZE) {
+        
+        
+        qWarning() << "NotificationService: Email queue full, rejecting new email";
+        emit notificationFailed("email",
+            tr("Email queue is full (%1 pending emails). Please try again later.").arg(MAX_QUEUE_SIZE));
+        return;
     }
-    
+
     m_emailQueue.enqueue({subject, body});
     
     if (m_sending) {
@@ -69,6 +73,10 @@ void NotificationService::processNextEmail()
         m_config = m_pendingConfig;
         m_hasPendingConfig = false;
         m_smtpTimeoutTimer->setInterval(m_config.smtpTimeoutMs > 0 ? m_config.smtpTimeoutMs : 60000);
+        
+        if (!m_config.emailEnabled) {
+            m_emailQueue.clear();
+        }
     }
 
     if (m_emailQueue.isEmpty()) {
@@ -112,7 +120,7 @@ void NotificationService::notifyTaskCompleted(const QString& taskName, bool succ
     QString body = tr("Your backup task '%1' has %2.\n\nTime: %3")
         .arg(taskName, status, QDateTime::currentDateTime().toString(Qt::ISODate));
     
-    if (m_config.emailEnabled) {
+    if (emailEnabledNow()) {
         sendEmail(subject, body);
     }
 }
@@ -123,9 +131,16 @@ void NotificationService::notifyError(const QString& taskName, const QString& er
     QString body = tr("Your backup task '%1' encountered an error:\n\n%2\n\nTime: %3")
         .arg(taskName, error, QDateTime::currentDateTime().toString(Qt::ISODate));
     
-    if (m_config.emailEnabled) {
+    if (emailEnabledNow()) {
         sendEmail(subject, body);
     }
+}
+
+
+
+bool NotificationService::emailEnabledNow() const
+{
+    return (m_hasPendingConfig ? m_pendingConfig : m_config).emailEnabled;
 }
 
 void NotificationService::setConfig(const NotificationConfig& config)
@@ -157,15 +172,31 @@ void NotificationService::onSocketConnected()
 
 void NotificationService::onSocketReadyRead()
 {
-    
-    m_smtpTimeoutTimer->start();
     m_responseBuffer += QString::fromUtf8(m_socket->readAll());
+    
+    
+    const int lastNl = m_responseBuffer.lastIndexOf(QLatin1Char('\n'));
+    if (lastNl >= 0) {
+        QString lastLine = m_responseBuffer.left(lastNl);
+        lastLine = lastLine.mid(lastLine.lastIndexOf(QLatin1Char('\n')) + 1).trimmed();
+        if (lastLine.length() >= 3 && (lastLine.length() == 3 || lastLine.at(3) != QLatin1Char('-'))) {
+            m_smtpTimeoutTimer->start();
+        }
+    }
     processSmtpResponse();
 }
 
 void NotificationService::onSocketError(QAbstractSocket::SocketError error)
 {
     Q_UNUSED(error);
+    
+    if (m_state == Disconnected) return;
+    
+    
+    if (m_state == WaitingForQuit) {
+        completeAcceptedEmail("Connection closed after QUIT");
+        return;
+    }
     m_smtpTimeoutTimer->stop();
     if (m_currentEmailFailed) return;
     m_currentEmailFailed = true;
@@ -177,7 +208,8 @@ void NotificationService::onSocketError(QAbstractSocket::SocketError error)
     if (m_currentRetryCount < MAX_RETRIES) {
         PendingEmail retryEmail{m_currentSubject, m_currentBody, m_currentRetryCount + 1};
         m_emailQueue.enqueue(retryEmail);
-        QTimer::singleShot(5000 * m_currentRetryCount, this, &NotificationService::processNextEmail);
+        
+        QTimer::singleShot(5000 * (m_currentRetryCount + 1), this, &NotificationService::processNextEmail);
     } else {
         emit notificationFailed("email", errorMsg);
         QTimer::singleShot(0, this, &NotificationService::processNextEmail);
@@ -186,6 +218,16 @@ void NotificationService::onSocketError(QAbstractSocket::SocketError error)
 
 void NotificationService::onSmtpTimeout()
 {
+    
+    if (m_state == Disconnected) {
+        m_smtpTimeoutTimer->stop();
+        return;
+    }
+    
+    if (m_state == WaitingForQuit) {
+        completeAcceptedEmail("Timeout waiting for reply to QUIT");
+        return;
+    }
     qWarning() << "NotificationService: SMTP timeout - aborting current email";
     if (m_currentEmailFailed) return;
     m_currentEmailFailed = true;
@@ -200,14 +242,32 @@ void NotificationService::onSmtpTimeout()
     if (m_currentRetryCount < MAX_RETRIES) {
         PendingEmail retryEmail{m_currentSubject, m_currentBody, m_currentRetryCount + 1};
         m_emailQueue.enqueue(retryEmail);
-        QTimer::singleShot(5000 * m_currentRetryCount, this, &NotificationService::processNextEmail);
+        
+        
+        const int timeoutRetryDelay = qBound(200, m_smtpTimeoutTimer->interval() * (m_currentRetryCount + 1), 5000);
+        QTimer::singleShot(timeoutRetryDelay, this, &NotificationService::processNextEmail);
     } else {
+        
+        const int timeoutMs = m_config.smtpTimeoutMs > 0 ? m_config.smtpTimeoutMs : m_smtpTimeoutTimer->interval();
         emit notificationFailed("email",
-            tr("SMTP server did not respond within 60 seconds.\n\n"
+            tr("SMTP server did not respond within %1 seconds.\n\n"
                "Possible cause: The server accepted the connection but is not sending data. "
-               "Check your firewall, SMTP server address, and port settings."));
+               "Check your firewall, SMTP server address, and port settings.").arg(QString::number(timeoutMs / 1000.0, 'g', 3)));
         QTimer::singleShot(0, this, &NotificationService::processNextEmail);
     }
+}
+
+void NotificationService::completeAcceptedEmail(const char* reason)
+{
+    
+    
+    qWarning() << "NotificationService:" << reason
+               << "- email was already accepted by the server";
+    m_smtpTimeoutTimer->stop();
+    m_state = Disconnected;
+    m_socket->abort();
+    emit notificationSent("email");
+    QTimer::singleShot(0, this, &NotificationService::processNextEmail);
 }
 
 void NotificationService::onSslErrors(const QList<QSslError>& errors)
@@ -230,7 +290,26 @@ void NotificationService::onSslErrors(const QList<QSslError>& errors)
     for (const QSslError& error : errors) {
         
         bool canIgnore = false;
+
         
+        
+        
+        if (!m_config.allowedSslErrors.isEmpty() && error.error() != QSslError::HostNameMismatch) {
+            QSslCertificate cert = error.certificate();
+            if (!cert.isNull()) {
+                QString fingerprint = cert.digest(QCryptographicHash::Sha256).toHex(':').toUpper();
+                if (m_config.allowedSslErrors.contains(fingerprint)) {
+                    canIgnore = true;
+                    qDebug() << "NotificationService: Allowing error for trusted certificate fingerprint:" << fingerprint;
+                }
+            }
+        }
+
+        if (canIgnore) {
+            ignorableErrors.append(error);
+            continue;
+        }
+
         switch (error.error()) {
             
             case QSslError::SelfSignedCertificate:
@@ -306,6 +385,14 @@ void NotificationService::onSslErrors(const QList<QSslError>& errors)
 bool NotificationService::shouldIgnoreSslError(const QSslError& error) const
 {
     
+    if (!m_config.allowedSslErrors.isEmpty() && error.error() != QSslError::HostNameMismatch) {
+        QSslCertificate cert = error.certificate();
+        if (!cert.isNull()) {
+            QString fingerprint = cert.digest(QCryptographicHash::Sha256).toHex(':').toUpper();
+            if (m_config.allowedSslErrors.contains(fingerprint)) return true;
+        }
+    }
+    
     switch (error.error()) {
         case QSslError::SelfSignedCertificate:
         case QSslError::SelfSignedCertificateInChain:
@@ -372,9 +459,74 @@ void NotificationService::failCurrentEmail(const QString& errorMsg)
     QTimer::singleShot(0, this, &NotificationService::processNextEmail);
 }
 
+
+
+void NotificationService::failCurrentEmailWithRetry(int code, const QString& errorMsg)
+{
+    static const int MAX_RETRIES = 3;
+    if (code >= 400 && code < 500 && !m_currentEmailFailed && m_currentRetryCount < MAX_RETRIES) {
+        m_currentEmailFailed = true;
+        m_state = Disconnected;
+        m_smtpTimeoutTimer->stop();
+        m_emailQueue.enqueue(PendingEmail{m_currentSubject, m_currentBody, m_currentRetryCount + 1});
+        m_socket->abort();
+        qWarning() << "NotificationService: transient SMTP reply" << code
+                   << "- retrying (attempt" << (m_currentRetryCount + 1) << "of" << MAX_RETRIES << ")";
+        QTimer::singleShot(5000 * (m_currentRetryCount + 1), this, &NotificationService::processNextEmail);
+        return;
+    }
+    failCurrentEmail(errorMsg);
+}
+
 QString NotificationService::encodeBase64(const QString& text)
 {
     return QString::fromLatin1(text.toUtf8().toBase64());
+}
+
+
+
+
+static QString encodeHeaderWords(const QString& text)
+{
+    const QByteArray utf8 = text.toUtf8();
+    
+    constexpr int CHUNK_BYTES = 45;
+    QString result;
+    for (int offset = 0; offset < utf8.size();) {
+        int length = qMin(CHUNK_BYTES, utf8.size() - offset);
+        
+        while (offset + length < utf8.size() && (static_cast<unsigned char>(utf8.at(offset + length)) & 0xC0) == 0x80) {
+            --length;
+        }
+        if (!result.isEmpty()) result += QStringLiteral("\r\n ");
+        result += QStringLiteral("=?UTF-8?B?") + QString::fromLatin1(utf8.mid(offset, length).toBase64()) + QStringLiteral("?=");
+        offset += length;
+    }
+    return result;
+}
+
+void NotificationService::startSmtpAuth()
+{
+    
+    
+    QStringList mechanisms;
+    for (const QString& ext : m_ehloExtensions) {
+        if (ext.section(QLatin1Char(' '), 0, 0).compare(QLatin1String("AUTH"), Qt::CaseInsensitive) == 0) {
+            mechanisms = ext.section(QLatin1Char(' '), 1).toUpper().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        }
+    }
+
+    
+    if (!mechanisms.contains(QLatin1String("LOGIN")) && mechanisms.contains(QLatin1String("PLAIN"))) {
+        m_state = WaitingForAuthPlain;
+        
+        sendSmtpCommand(QStringLiteral("AUTH PLAIN ") + encodeBase64(
+            QString(QChar(0)) + m_config.emailUsername + QChar(0) + m_config.emailPassword));
+        return;
+    }
+
+    m_state = WaitingForAuthLogin;
+    sendSmtpCommand(QStringLiteral("AUTH LOGIN"));
 }
 
 void NotificationService::processSmtpResponse()
@@ -417,7 +569,7 @@ void NotificationService::processSmtpResponse()
                 m_state = WaitingForEhlo;
                 sendSmtpCommand("EHLO localhost");
             } else {
-                failCurrentEmail(tr("SMTP server rejected connection.\n\nPossible cause: Incorrect SMTP server address or port.\n\nServer response: %1").arg(line));
+                failCurrentEmailWithRetry(code, tr("SMTP server rejected connection.\n\nPossible cause: Incorrect SMTP server address or port.\n\nServer response: %1").arg(line));
             }
             break;
             
@@ -441,11 +593,10 @@ void NotificationService::processSmtpResponse()
                     m_state = WaitingForStartTls;
                     sendSmtpCommand("STARTTLS");
                 } else {
-                    m_state = WaitingForAuthLogin;
-                    sendSmtpCommand("AUTH LOGIN");
+                    startSmtpAuth();
                 }
             } else {
-                failCurrentEmail(tr("SMTP EHLO command failed.\n\nPossible cause: The server does not support this protocol, or the SMTP port is incorrect (e.g., using an IMAP/POP3 port).\n\nServer response: %1").arg(line));
+                failCurrentEmailWithRetry(code, tr("SMTP EHLO command failed.\n\nPossible cause: The server does not support this protocol, or the SMTP port is incorrect (e.g., using an IMAP/POP3 port).\n\nServer response: %1").arg(line));
             }
             break;
             
@@ -463,16 +614,16 @@ void NotificationService::processSmtpResponse()
                 }, Qt::SingleShotConnection);
             } else {
                 qWarning() << "NotificationService: STARTTLS rejected by server, aborting to prevent plaintext auth";
+                
                 failCurrentEmail(tr("STARTTLS not supported by server.\n\nPossible cause: The SMTP server does not support TLS encryption on this port. Try using port 465 (SSL/TLS) instead.\n\nServer response: %1").arg(line));
             }
             break;
             
         case WaitingForEhloAfterTls:
             if (code == 250) {
-                m_state = WaitingForAuthLogin;
-                sendSmtpCommand("AUTH LOGIN");
+                startSmtpAuth();
             } else {
-                failCurrentEmail(tr("TLS handshake succeeded but EHLO failed.\n\nPossible cause: Server configuration issue.\n\nServer response: %1").arg(line));
+                failCurrentEmailWithRetry(code, tr("TLS handshake succeeded but EHLO failed.\n\nPossible cause: Server configuration issue.\n\nServer response: %1").arg(line));
             }
             break;
             
@@ -481,7 +632,7 @@ void NotificationService::processSmtpResponse()
                 m_state = WaitingForUsername;
                 sendSmtpCommand(encodeBase64(m_config.emailUsername));
             } else {
-                failCurrentEmail(tr("SMTP AUTH LOGIN not supported.\n\nPossible cause: The server requires a different authentication method, or this account has authentication disabled.\n\nServer response: %1").arg(line));
+                failCurrentEmailWithRetry(code, tr("SMTP AUTH LOGIN not supported.\n\nPossible cause: The server requires a different authentication method, or this account has authentication disabled.\n\nServer response: %1").arg(line));
             }
             break;
             
@@ -490,16 +641,17 @@ void NotificationService::processSmtpResponse()
                 m_state = WaitingForPassword;
                 sendSmtpCommand(encodeBase64(m_config.emailPassword));
             } else {
-                failCurrentEmail(tr("Username rejected by server.\n\nPossible cause: Email address format is incorrect, or this account is not allowed to send emails.\n\nServer response: %1").arg(line));
+                failCurrentEmailWithRetry(code, tr("Username rejected by server.\n\nPossible cause: Email address format is incorrect, or this account is not allowed to send emails.\n\nServer response: %1").arg(line));
             }
             break;
             
+        case WaitingForAuthPlain:
         case WaitingForPassword:
             if (code == 235) {
                 m_state = WaitingForMailFrom;
                 sendSmtpCommand(QString("MAIL FROM:<%1>").arg(sanitizeEmailAddress(m_config.emailUsername)));
             } else {
-                failCurrentEmail(tr("Authentication failed.\n\nPossible cause: Incorrect email authorization code or password. Many email providers require an app-specific authorization code instead of your login password.\n\nServer response: %1").arg(line));
+                failCurrentEmailWithRetry(code, tr("Authentication failed.\n\nPossible cause: Incorrect email authorization code or password. Many email providers require an app-specific authorization code instead of your login password.\n\nServer response: %1").arg(line));
             }
             break;
             
@@ -508,16 +660,17 @@ void NotificationService::processSmtpResponse()
                 m_state = WaitingForRcptTo;
                 sendSmtpCommand(QString("RCPT TO:<%1>").arg(sanitizeEmailAddress(m_config.recipientEmail)));
             } else {
-                failCurrentEmail(tr("Sender address rejected.\n\nPossible cause: The email account does not have permission to send, or the sender address format is incorrect.\n\nServer response: %1").arg(line));
+                failCurrentEmailWithRetry(code, tr("Sender address rejected.\n\nPossible cause: The email account does not have permission to send, or the sender address format is incorrect.\n\nServer response: %1").arg(line));
             }
             break;
             
         case WaitingForRcptTo:
-            if (code == 250) {
+            
+            if (code == 250 || code == 251 || code == 252) {
                 m_state = WaitingForData;
                 sendSmtpCommand("DATA");
             } else {
-                failCurrentEmail(tr("Recipient address rejected.\n\nPossible cause: Recipient email address is incorrect or not accepted by the server.\n\nServer response: %1").arg(line));
+                failCurrentEmailWithRetry(code, tr("Recipient address rejected.\n\nPossible cause: Recipient email address is incorrect or not accepted by the server.\n\nServer response: %1").arg(line));
             }
             break;
             
@@ -529,7 +682,7 @@ void NotificationService::processSmtpResponse()
                 QString safeTo = sanitizeEmailAddress(m_config.recipientEmail);
                 emailContent += QString("From: %1\r\n").arg(safeFrom);
                 emailContent += QString("To: %1\r\n").arg(safeTo);
-                emailContent += QString("Subject: =?UTF-8?B?%1?=\r\n").arg(encodeBase64(m_currentSubject));
+                emailContent += "Subject: " + encodeHeaderWords(m_currentSubject) + "\r\n";
                 emailContent += "MIME-Version: 1.0\r\n";
                 emailContent += "Content-Type: text/plain; charset=UTF-8\r\n";
                 emailContent += "Content-Transfer-Encoding: base64\r\n";
@@ -547,7 +700,7 @@ void NotificationService::processSmtpResponse()
                 }
                 m_socket->flush();
             } else {
-                failCurrentEmail(tr("DATA command rejected.\n\nPossible cause: Server refused to accept email data.\n\nServer response: %1").arg(line));
+                failCurrentEmailWithRetry(code, tr("DATA command rejected.\n\nPossible cause: Server refused to accept email data.\n\nServer response: %1").arg(line));
             }
             break;
             
@@ -556,7 +709,7 @@ void NotificationService::processSmtpResponse()
                 m_state = WaitingForQuit;
                 sendSmtpCommand("QUIT");
             } else {
-                failCurrentEmail(tr("Email content rejected by server.\n\nPossible cause: Email content triggered server spam filter or policy restriction.\n\nServer response: %1").arg(line));
+                failCurrentEmailWithRetry(code, tr("Email content rejected by server.\n\nPossible cause: Email content triggered server spam filter or policy restriction.\n\nServer response: %1").arg(line));
             }
             break;
             

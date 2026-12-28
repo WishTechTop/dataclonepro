@@ -63,18 +63,7 @@ namespace {
 
 inline bool isActiveTaskStatus(Task::Status status)
 {
-    switch (status) {
-    case Task::Status::Pending:
-    case Task::Status::Scanning:
-    case Task::Status::Running:
-    case Task::Status::Paused:
-    case Task::Status::Waiting:
-        return true;
-    case Task::Status::Completed:
-    case Task::Status::Failed:
-        return false;
-    }
-    return false;
+    return Task::isActiveStatus(status);
 }
 
 
@@ -95,15 +84,6 @@ inline bool isTaskPathOnDrive(const QString& taskPath, const QString& drivePath)
     return DiskUtils::areSameDisk(taskPath, drivePath);
 }
 
-inline bool isTaskOnDrive(const TaskConfig& config, const QString& drivePath)
-{
-    if (drivePath.isEmpty()) return false;
-    if (isTaskPathOnDrive(config.sourcePath, drivePath)) return true;
-    for (const QString& destPath : config.destinationPaths) {
-        if (isTaskPathOnDrive(destPath, drivePath)) return true;
-    }
-    return false;
-}
 } 
 #include <QSet>
 #include <QSharedPointer>
@@ -224,7 +204,12 @@ TaskConfigPanel::TaskConfigPanel(QWidget* parent)
 #endif
 {
 	setupUI();
+	
+	refreshChecksumAlgorithms();
 	updateDestinationVisibility();
+	
+	
+	m_defaultChecksumValue = (m_checksumCombo && m_checksumCombo->count() > 0) ? m_checksumCombo->currentData().toInt() : -1;
 
 	setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
 	installEventFilter(this);
@@ -319,6 +304,10 @@ void TaskConfigPanel::setupUI()
 	m_volumesProxyModel->setSourceModel(m_fileSystemModel);
 	m_dirTreeView->setModel(m_volumesProxyModel);
 	m_dirTreeView->setRootIndex(m_volumesProxyModel->mapFromSource(m_fileSystemModel->index("/Volumes")));
+	m_volumesWatcher = new QFileSystemWatcher(this);
+	m_volumesWatcher->addPath(QStringLiteral("/Volumes"));
+	connect(m_volumesWatcher, &QFileSystemWatcher::directoryChanged,
+	        this, &TaskConfigPanel::onVolumesDirectoryChanged);
 #else
 	m_dirTreeView->setModel(m_fileSystemModel);
 	m_dirTreeView->setRootIndex(m_fileSystemModel->index(""));
@@ -413,7 +402,7 @@ void TaskConfigPanel::setupUI()
 	
 	connect(m_taskNameEdit, &QLineEdit::textChanged, this, [this](const QString& text) {
 		setFieldError(m_taskNameEdit, false);
-		int width = calcDisplayWidth(text);
+		int width = calcDisplayWidth(text.trimmed());
 		if (width > MAX_TASK_NAME_WIDTH) {
 			setInfoMessage(TaskConfigPanel::tr("Task name too long (max 40 characters)"), true);
 		}
@@ -772,6 +761,16 @@ void TaskConfigPanel::updateParallelCopyLabel()
 	}
 }
 
+
+static bool isSameDirName(const QString& a, const QString& b)
+{
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+	return a.compare(b, Qt::CaseInsensitive) == 0;
+#else
+	return a == b;
+#endif
+}
+
 void TaskConfigPanel::autoAppendSourceDirToSingleDest(DropLineEdit* destEdit)
 {
 	if (!m_keepSourceDirNameCheck->isChecked()) return;
@@ -782,7 +781,7 @@ void TaskConfigPanel::autoAppendSourceDirToSingleDest(DropLineEdit* destEdit)
 	if (sourceDirName.isEmpty()) return;
 
 	QDir dir(destPath);
-	if (dir.dirName() == sourceDirName) return;
+	if (isSameDirName(dir.dirName(), sourceDirName)) return;
 
 	destEdit->blockSignals(true);
 	destEdit->setText(QDir::toNativeSeparators(dir.filePath(sourceDirName)));
@@ -850,7 +849,7 @@ QString TaskConfigPanel::ensureSourceDirAppended(const QString& destPath) const
 
 	
 	QDir dir(destPath);
-	if (dir.dirName() == sourceDirName) {
+	if (isSameDirName(dir.dirName(), sourceDirName)) {
 		return destPath;
 	}
 
@@ -884,13 +883,18 @@ void TaskConfigPanel::onRemoveDest2()
 		return;
 	}
 
-	
-	if (m_dest3Label->isVisible()) {
+	if (m_dest3Label->isVisible() && !m_dest3PathEdit->text().trimmed().isEmpty()) {
+		
+		m_dest2PathEdit->setText(m_dest3PathEdit->text());
 		m_dest3PathEdit->clear();
 		showDest3Row(false);
+		showDest2Row(true);
+	} else {
+		m_dest2PathEdit->clear();
+		m_dest3PathEdit->clear();
+		showDest3Row(false);
+		showDest2Row(false);
 	}
-	m_dest2PathEdit->clear();
-	showDest2Row(false);
 	updateDestinationVisibility();
 }
 
@@ -989,11 +993,23 @@ void TaskConfigPanel::setTaskConfig(const TaskConfig& config)
 	updateDestinationVisibility();
 
 	
-	for (int i = 0; i < m_checksumCombo->count(); ++i) {
-		if (static_cast<ChecksumAlgorithm>(m_checksumCombo->itemData(i).toInt()) == config.checksumAlgorithm) {
-			m_checksumCombo->setCurrentIndex(i);
-			break;
+	
+	
+	{
+		removeTemporarilyShownChecksums();
+		int matched = -1;
+		for (int i = 0; i < m_checksumCombo->count(); ++i) {
+			if (static_cast<ChecksumAlgorithm>(m_checksumCombo->itemData(i).toInt()) == config.checksumAlgorithm) {
+				matched = i;
+				break;
+			}
 		}
+		if (matched < 0) {
+			m_checksumCombo->addItem(QLatin1String(algorithmDisplayName(config.checksumAlgorithm)),
+			                         static_cast<int>(config.checksumAlgorithm));
+			matched = m_checksumCombo->count() - 1;
+		}
+		m_checksumCombo->setCurrentIndex(matched);
 	}
 
 	m_skipIdenticalCheck->setChecked(config.skipIdenticalFiles);
@@ -1023,13 +1039,29 @@ void TaskConfigPanel::clearForm()
 	showDest3Row(false);
 	updateDestinationVisibility();
 
-	m_checksumCombo->setCurrentIndex(1);  
+	
+	removeTemporarilyShownChecksums();
+	const ChecksumAlgorithm defaultAlgo = SchemaVersionManager::instance().getDefaultAlgorithm();
+	int defaultIndex = -1;
+	for (int i = 0; i < m_checksumCombo->count(); ++i) {
+		if (static_cast<ChecksumAlgorithm>(m_checksumCombo->itemData(i).toInt()) == defaultAlgo) {
+			defaultIndex = i;
+			break;
+		}
+	}
+	m_checksumCombo->setCurrentIndex(defaultIndex >= 0 ? defaultIndex : 0);
 	m_skipIdenticalCheck->setChecked(false);
 	m_keepSourceDirNameCheck->setChecked(true);  
 	m_parallelCopyCheck->setChecked(false);
 	m_notificationCheck->setChecked(false);
 	updateParallelCopyLabel();
 	clearAllFieldErrors();
+
+	
+	
+	m_defaultDest2Visible = false;
+	m_defaultDest3Visible = false;
+	m_defaultChecksumValue = m_checksumCombo->count() > 0 ? m_checksumCombo->currentData().toInt() : -1;
 }
 
 
@@ -1089,6 +1121,16 @@ void TaskConfigPanel::checkSameDiskWarningOnDrop()
 void TaskConfigPanel::updateWarningLabel()
 {
 	
+}
+
+void TaskConfigPanel::removeTemporarilyShownChecksums()
+{
+	const QList<ChecksumAlgorithm> visible = SchemaVersionManager::instance().getVisibleAlgorithms();
+	for (int i = m_checksumCombo->count() - 1; i >= 0; --i) {
+		if (!visible.contains(static_cast<ChecksumAlgorithm>(m_checksumCombo->itemData(i).toInt()))) {
+			m_checksumCombo->removeItem(i);
+		}
+	}
 }
 
 void TaskConfigPanel::refreshChecksumAlgorithms()
@@ -1193,8 +1235,27 @@ void TaskConfigPanel::onCreateButtonClicked()
 	emit createTaskRequested();
 }
 
+bool TaskConfigPanel::isFormBlank() const
+{
+	if (m_defaultChecksumValue >= 0 && m_checksumCombo->currentData().toInt() != m_defaultChecksumValue) return false;
+	
+	if ((!m_dest2Label->isHidden()) != m_defaultDest2Visible || (!m_dest3Label->isHidden()) != m_defaultDest3Visible) return false;
+	return m_taskNameEdit->text().trimmed().isEmpty()
+		&& m_sourcePathEdit->text().trimmed().isEmpty()
+		&& m_dest1PathEdit->text().trimmed().isEmpty()
+		&& m_dest2PathEdit->text().trimmed().isEmpty()
+		&& m_dest3PathEdit->text().trimmed().isEmpty();
+}
+
 void TaskConfigPanel::applyDefaultSettings(const AppSettings& settings)
 {
+	
+	
+	
+	if (!isFormBlank()) {
+		return;
+	}
+
 	
 	showDest2Row(false);
 	showDest3Row(false);
@@ -1205,6 +1266,9 @@ void TaskConfigPanel::applyDefaultSettings(const AppSettings& settings)
 	if (settings.defaultDestinationCount >= 3) {
 		showDest3Row(true);
 	}
+	m_defaultDest2Visible = (settings.defaultDestinationCount >= 2);
+	m_defaultDest3Visible = (settings.defaultDestinationCount >= 3);
+	m_defaultChecksumValue = static_cast<int>(settings.defaultChecksumAlgorithm); 
 
 	
 	if (settings.defaultDestinationCount >= 2) {
@@ -1234,6 +1298,10 @@ void TaskConfigPanel::applyDefaultSettings(const AppSettings& settings)
 			m_checksumCombo->setCurrentIndex(i);
 			break;
 		}
+	}
+	
+	if (m_checksumCombo->count() > 0) {
+		m_defaultChecksumValue = m_checksumCombo->currentData().toInt();
 	}
 }
 
@@ -1345,21 +1413,24 @@ QPixmap TaskConfigPanel::createBulbIcon(int size, const QColor& color)
 
 bool TaskConfigPanel::isTaskNameLengthValid() const
 {
-	return calcDisplayWidth(m_taskNameEdit->text()) <= MAX_TASK_NAME_WIDTH;
+	return calcDisplayWidth(m_taskNameEdit->text().trimmed()) <= MAX_TASK_NAME_WIDTH;
 }
 
 void TaskConfigPanel::truncateTaskName()
 {
-	const QString& text = m_taskNameEdit->text();
+	const QString text = m_taskNameEdit->text().trimmed();
 	int width = 0;
 	int truncatePos = text.length();
 	for (int i = 0; i < text.length(); ++i) {
-		int charWidth = (text[i].unicode() > 0x7F) ? 2 : 1;
+		const bool surrogatePair = text[i].isHighSurrogate() && i + 1 < text.length()
+			&& text[i + 1].isLowSurrogate();
+		const int charWidth = surrogatePair ? 4 : ((text[i].unicode() > 0x7F) ? 2 : 1);
 		if (width + charWidth > MAX_TASK_NAME_WIDTH) {
 			truncatePos = i;
 			break;
 		}
 		width += charWidth;
+		if (surrogatePair) ++i;
 	}
 	if (truncatePos < text.length()) {
 		m_taskNameEdit->setText(text.left(truncatePos));
@@ -1599,13 +1670,20 @@ QString TaskConfigPanel::getDriveRoot(const QString& path)
 		
 		return path.left(2).toUpper() + "\\";
 	}
-#else
-	QStorageInfo si(path);
-	if (si.isValid()) {
-		return si.rootPath();
-	}
-#endif
 	return QString();
+#else
+	return DiskUtils::getDiskIdentifier(path);
+#endif
+}
+
+bool TaskConfigPanel::isTaskOnDrive(const TaskConfig& config, const QString& drivePath)
+{
+	if (drivePath.isEmpty()) return false;
+	if (isTaskPathOnDrive(config.sourcePath, drivePath)) return true;
+	for (const QString& destPath : config.destinationPaths) {
+		if (isTaskPathOnDrive(destPath, drivePath)) return true;
+	}
+	return false;
 }
 
 bool TaskConfigPanel::isRemovableDrive(const QString& drivePath)
@@ -1631,6 +1709,7 @@ bool TaskConfigPanel::isRemovableDrive(const QString& drivePath)
 		}
 		
 		if (deviceInfo.name.isEmpty() && deviceInfo.bsdName.isEmpty()) {
+			if (isNetworkDrive(rootPath)) return false;
 			
 			return rootPath.startsWith("/Volumes/") && rootPath != "/";
 		}
@@ -1908,18 +1987,20 @@ void TaskConfigPanel::onDeviceMountedMac(const QString& devicePath, const Device
 		setInfoMessage(message, false);
 	}
 
-	if (isDriveManuallyRemoved(devicePath)) {
-		qDebug() << "Device was manually removed, keeping hidden in directory tree:" << devicePath;
-		if (m_volumesProxyModel) {
-			m_volumesProxyModel->invalidate();
-		}
-	} else {
-		m_refreshDebounceTimer->start();
+	m_processedMacUnmounts.remove(devicePath);
+	
+	unmarkDriveAsRemoved(devicePath);
+	if (m_volumesProxyModel) {
+		m_volumesProxyModel->invalidate();
 	}
+	m_refreshDebounceTimer->start();
 }
 
 void TaskConfigPanel::onDeviceUnmountedMac(const QString& devicePath)
 {
+	
+	if (m_processedMacUnmounts.contains(devicePath)) return;
+	m_processedMacUnmounts.insert(devicePath);
 	qDebug() << "Device unmounted:" << devicePath;
 
 	if (!isDriveManuallyRemoved(devicePath)) {
@@ -2463,24 +2544,39 @@ bool TaskConfigPanel::validateCreateInputs()
 	if (m_dest2Label->isVisible()) destEdits << m_dest2PathEdit;
 	if (m_dest3Label->isVisible()) destEdits << m_dest3PathEdit;
 
-	QSet<QString> seenDests;
+	QStringList seenDests;
 	bool hasDuplicateDest = false;
+	bool hasNestedDest = false;
 	for (DropLineEdit* edit : destEdits) {
 		const QString raw = edit->text().trimmed();
 		if (raw.isEmpty()) continue;
-		const QString finalPath = QDir::cleanPath(
-			QDir::fromNativeSeparators(ensureSourceDirAppended(raw)))
-			.toLower();
-		if (seenDests.contains(finalPath)) {
+		const QString finalPath = ensureSourceDirAppended(raw);
+		bool duplicate = false;
+		bool nested = false;
+		for (const QString& previous : seenDests) {
+			if (FileCopier::pathsResolveToSameLocation(previous, finalPath)) {
+				duplicate = true;
+				break;
+			}
+			if (FileCopier::pathsAreNested(previous, finalPath)) {
+				nested = true;
+				break;
+			}
+		}
+		if (duplicate || nested) {
 			setFieldError(edit, true);
 			allValid = false;
-			hasDuplicateDest = true;
+			hasDuplicateDest = hasDuplicateDest || duplicate;
+			hasNestedDest = hasNestedDest || nested;
 		} else {
-			seenDests.insert(finalPath);
+			seenDests.append(finalPath);
 		}
 	}
 	if (hasDuplicateDest) {
 		setInfoMessage(tr("Destination paths must not be duplicated"), true);
+	} else if (hasNestedDest) {
+		
+		setInfoMessage(tr("Destination paths must not be nested"), true);
 	}
 
 	return allValid;

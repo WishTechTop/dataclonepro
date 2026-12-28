@@ -12,6 +12,7 @@
 #include <QDir>
 #include <QDateTime>
 #include <QHash>
+#include <QSet>
 #include <QSqlQuery>
 #include <QLocale>
 #include <cmath>
@@ -77,6 +78,18 @@ namespace {
         if (totalSerialMs > 0) return totalSerialMs / 1000.0;
         return 0.0;
     }
+
+    
+    
+    
+    void applyTaskRowDurationFallback(TaskStatistics& stats, const QMap<QString, SubTaskTimeRecord>& subRecords)
+    {
+        if (stats.durationMs > 0 || subRecords.isEmpty()) return;
+        const double seconds = calcDurationFromSubTaskRecords(subRecords);
+        if (seconds <= 0.0) return;
+        stats.durationSeconds = seconds;
+        stats.durationMs = qRound64(seconds * 1000.0);
+    }
 } 
 
  
@@ -90,9 +103,10 @@ namespace {
 		int pos = 0;
 
 		for (int i = 0; i < name.length(); ++i) {
-			QChar ch = name.at(i);
+			const QChar ch = name.at(i);
+		const bool isSurrogatePair = ch.isHighSurrogate() && (i + 1 < name.length()) && name.at(i + 1).isLowSurrogate();
 			
-			if (ch.unicode() >= 0x4E00 && ch.unicode() <= 0x9FFF) {
+			if (isSurrogatePair || (ch.unicode() >= 0x4E00 && ch.unicode() <= 0x9FFF)) {
 				charCount += 2;  
 			}
 			else {
@@ -102,7 +116,7 @@ namespace {
 			if (charCount > 40) {
 				return name.left(pos) + "...";
 			}
-			pos = i + 1;
+			pos = i + (isSurrogatePair ? 2 : 1);
 		}
 
 		return name;
@@ -219,6 +233,11 @@ namespace {
 
 namespace {
 
+	QString formatFileExtensionHtml(const QString& extension)
+	{
+		return extension.isEmpty() ? QStringLiteral("-") : extension.toUpper().toHtmlEscaped();
+	}
+
 	  
 	QString generateFormatDistributionTables(const QMap<QString, int>& formatDist,
 	                                          const QString& style,
@@ -258,7 +277,7 @@ namespace {
 				out << "<table width=\"100%\" border=\"1\" cellspacing=\"0\" cellpadding=\"8\" bgcolor=\"#1e1e1e\" bordercolor=\"#3c3c3c\">\n";
 				out << "<tr bgcolor=\"#1e1e1e\">";
 				for (int i = chunk; i < end; ++i) {
-					QString label = entries[i].first.isEmpty() ? specialFormatsLabel : entries[i].first.toUpper();
+					const QString label = (entries[i].first.isEmpty() ? specialFormatsLabel : entries[i].first.toUpper()).toHtmlEscaped();
 					out << "<th width=\"" << (100 / COLS_PER_ROW) << "%\"><font color=\"#7c4dff\">" << label << "</font></th>";
 				}
 				
@@ -278,7 +297,7 @@ namespace {
 				out << "        <table width=\"100%\">\n";
 				out << "            <tr>";
 				for (int i = chunk; i < end; ++i) {
-					QString label = entries[i].first.isEmpty() ? specialFormatsLabel : entries[i].first.toUpper();
+					const QString label = (entries[i].first.isEmpty() ? specialFormatsLabel : entries[i].first.toUpper()).toHtmlEscaped();
 					out << "<th width=\"" << (100 / COLS_PER_ROW) << "%\">" << label << "</th>";
 				}
 				for (int i = colCount; i < COLS_PER_ROW; ++i) {
@@ -388,9 +407,26 @@ SummaryStatistics StatisticsService::calculateSummary(const QStringList& taskIds
 
 	
 	
-	QList<TaskRecord> records = m_repository->getTasksByIds(taskIds);
+	bool queryOk = false;
+	QList<TaskRecord> records = m_repository->getTasksByIds(taskIds, &queryOk);
+	if (!queryOk) {
+		QString error = tr("Failed to query selected tasks");
+		qWarning() << "StatisticsService:" << error;
+		emit errorOccurred(error);
+		return summary;
+	}
+	const int requestedTaskCount = QSet<QString>(taskIds.begin(), taskIds.end()).size();
+	if (records.size() < requestedTaskCount) {
+		qWarning() << "StatisticsService:" << (requestedTaskCount - records.size())
+		           << "selected task(s) unavailable and excluded from summary";
+	}
 
-	QMap<QString, QMap<QString, int>> allFormatDistributions = m_repository->getFileFormatDistributionBatch(taskIds);
+	bool distOk = false;
+	QMap<QString, QMap<QString, int>> allFormatDistributions = m_repository->getFileFormatDistributionBatch(taskIds, &distOk);
+	if (!distOk) {
+		emit errorOccurred(tr("Failed to query file format distribution"));
+		return summary;
+	}
 
 	QStringList recordIds;
 	for (const TaskRecord& r : records) recordIds.append(r.id);
@@ -409,9 +445,11 @@ SummaryStatistics StatisticsService::calculateSummary(const QStringList& taskIds
 		if (record.copyDurationMs > 0) {
 			summary.totalDurationSeconds += record.copyDurationMs / 1000.0;
 		} else {
-			QMap<QString, SubTaskTimeRecord> subRecs = allSubTaskTimes.value(record.id);
-			if (!subRecs.isEmpty()) {
-				summary.totalDurationSeconds += calcDurationFromSubTaskRecords(subRecs);
+			
+			
+			const double subSeconds = calcDurationFromSubTaskRecords(allSubTaskTimes.value(record.id));
+			if (subSeconds > 0.0) {
+				summary.totalDurationSeconds += subSeconds;
 			} else if (record.startedAt.isValid() && record.completedAt.isValid()) {
 				summary.totalDurationSeconds += record.startedAt.msecsTo(record.completedAt) / 1000.0;
 			}
@@ -433,9 +471,10 @@ SummaryStatistics StatisticsService::calculateSummary(const QStringList& taskIds
 	return summary;
 }
 
-QList<TaskStatistics> StatisticsService::getTaskStatistics(const QStringList& taskIds)
+QList<TaskStatistics> StatisticsService::getTaskStatistics(const QStringList& taskIds, bool* queryOk)
 {
 	QList<TaskStatistics> result;
+	if (queryOk) *queryOk = true;
 
 	
 	if (taskIds.isEmpty()) {
@@ -444,6 +483,7 @@ QList<TaskStatistics> StatisticsService::getTaskStatistics(const QStringList& ta
 	}
 
 	if (!m_repository) {
+		if (queryOk) *queryOk = false;
 		QString error = "Repository not available";
 		qWarning() << "StatisticsService:" << error;
 		emit errorOccurred(error);
@@ -452,15 +492,35 @@ QList<TaskStatistics> StatisticsService::getTaskStatistics(const QStringList& ta
 
 	
 	
-	QList<TaskRecord> records = m_repository->getTasksByIds(taskIds);
+	bool recordsOk = false;
+	QList<TaskRecord> records = m_repository->getTasksByIds(taskIds, &recordsOk);
+	if (!recordsOk) {
+		if (queryOk) *queryOk = false;
+		QString error = tr("Failed to query selected tasks");
+		qWarning() << "StatisticsService:" << error;
+		emit errorOccurred(error);
+		return result;
+	}
 
 	
 	
-	QMap<QString, QMap<QString, int>> batchFormatDist = m_repository->getFileFormatDistributionBatch(taskIds);
+	
+	bool formatQueryOk = true;
+	QMap<QString, QMap<QString, int>> batchFormatDist =
+		m_repository->getFileFormatDistributionBatch(taskIds, &formatQueryOk);
+	if (!formatQueryOk) {
+		if (queryOk) *queryOk = false;
+		QString error = tr("Failed to query file format distribution");
+		qWarning() << "StatisticsService:" << error;
+		emit errorOccurred(error);
+		return QList<TaskStatistics>();
+	}
+	QMap<QString, QMap<QString, SubTaskTimeRecord>> allSubTaskTimes = m_repository->getSubTaskTimeRecordsBatch(taskIds);
 
 	for (const TaskRecord& record : records) {
 		
 		TaskStatistics stats = TaskStatistics::fromTaskRecord(record);
+		applyTaskRowDurationFallback(stats, allSubTaskTimes.value(record.id));
 
 		
 		stats.formatDistribution = batchFormatDist.value(record.id);
@@ -500,7 +560,12 @@ QMap<QString, int> StatisticsService::getFileFormatDistribution(const QStringLis
 
 	
 	
-	QMap<QString, QMap<QString, int>> allFormatDistributions = m_repository->getFileFormatDistributionBatch(taskIds);
+	bool distOk = false;
+	QMap<QString, QMap<QString, int>> allFormatDistributions = m_repository->getFileFormatDistributionBatch(taskIds, &distOk);
+	if (!distOk) {
+		emit errorOccurred(tr("Failed to query file format distribution"));
+		return distribution;
+	}
 	for (auto it = allFormatDistributions.constBegin(); it != allFormatDistributions.constEnd(); ++it) {
 		mergeFormatDistribution(distribution, it.value());
 	}
@@ -512,19 +577,33 @@ QMap<QString, int> StatisticsService::getFileFormatDistribution(const QStringLis
 
 
 
-QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int filePage, int filePageSize)
+QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int filePage, int filePageSize,
+                                               bool* queryOk)
 {
-	if (!m_repository) return QString();
+	if (taskIds.isEmpty()) {
+		if (queryOk) *queryOk = false;
+		emit errorOccurred(tr("Invalid report preview parameters"));
+		return QString();
+	}
+	if (!m_repository) {
+		if (queryOk) *queryOk = false;
+		return QString();
+	}
 	if (filePageSize <= 0) filePageSize = 100;
 
 	QString html;
 	QTextStream stream(&html);
 
 	
-	QList<TaskStatistics> taskStats = getTaskStatistics(taskIds);
+	bool statsOk = false;
+	QList<TaskStatistics> taskStats = getTaskStatistics(taskIds, &statsOk);
+	if (queryOk) *queryOk = statsOk;
+	if (!statsOk) return QString();
 
 	QStringList statIds;
 	for (const TaskStatistics& s : taskStats) statIds.append(s.taskId);
+	const int missingTaskCount = QSet<QString>(taskIds.begin(), taskIds.end()).size()
+		- QSet<QString>(statIds.begin(), statIds.end()).size();
 	QMap<QString, QMap<QString, SubTaskTimeRecord>> allSubTaskTimes = m_repository->getSubTaskTimeRecordsBatch(statIds);
 
 	SummaryStatistics summary;
@@ -539,9 +618,10 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 		if (stats.durationMs > 0) {
 			summary.totalDurationSeconds += stats.durationMs / 1000.0;
 		} else {
-			QMap<QString, SubTaskTimeRecord> subRecs = allSubTaskTimes.value(stats.taskId);
-			if (!subRecs.isEmpty()) {
-				summary.totalDurationSeconds += calcDurationFromSubTaskRecords(subRecs);
+			
+			const double subSeconds = calcDurationFromSubTaskRecords(allSubTaskTimes.value(stats.taskId));
+			if (subSeconds > 0.0) {
+				summary.totalDurationSeconds += subSeconds;
 			} else if (stats.startedAt.isValid() && stats.completedAt.isValid()) {
 				summary.totalDurationSeconds += stats.startedAt.msecsTo(stats.completedAt) / 1000.0;
 			}
@@ -557,12 +637,17 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 	QList<TaskFileInfo> taskFileInfos;
 
 	for (const TaskStatistics& stats : taskStats) {
-		int count = stats.totalFiles;
+		
+		bool countOk = true;
+		int count = m_repository->getFileRecordCount(stats.taskId, &countOk);
+		if (!countOk) {
+			if (queryOk) *queryOk = false;
+			QString error = tr("Failed to query file records");
+			qWarning() << "StatisticsService:" << error;
+			emit errorOccurred(error);
+			return QString();
+		}
 		if (count > 0) {
-			
-			
-			
-			
 			
 			taskFileInfos.append({ stats.taskId, stats.taskName, count, stats.checksumAlgorithm });
 			totalFiles += count;
@@ -573,7 +658,8 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 	const qint64 totalPages64 = (totalFiles + filePageSize - 1) / filePageSize;
 	int totalPages = static_cast<int>(qMin<qint64>(qMax<qint64>(totalPages64, 1),
 	                                              (std::numeric_limits<int>::max)()));
-	if (filePage < 0) filePage = 0;
+	const bool showFileDetails = (filePage >= 0);
+		if (filePage < 0) filePage = 0;
 	if (filePage >= totalPages) filePage = totalPages - 1;
 
 	
@@ -584,6 +670,11 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 		
 		stream << "<p align=\"center\"><font size=\"5\" color=\"#ffffff\"><b>" << tr("Task Summary Report (Preview)") << "</b></font></p>\n";
 		stream << "<hr color=\"#3c3c3c\">\n";
+		if (missingTaskCount > 0) {
+			stream << "<p><font color=\"#e8a855\"><b>"
+			       << tr("Warning: %1 selected task(s) were unavailable and excluded from this report.").arg(missingTaskCount)
+			       << "</b></font></p>\n";
+		}
 
 		
 		stream << "<p><font size=\"3\" color=\"#e8a855\"><b>" << tr("Overall Statistics") << "</b></font></p>\n";
@@ -648,7 +739,7 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 	}
 
 	
-	if (totalFiles > 0) {
+	if (showFileDetails && totalFiles > 0) {
 		stream << "<p><font size=\"3\" color=\"#e8a855\"><b>" << tr("File Details") << "</b></font>";
 		stream << " <font color=\"#909090\" size=\"2\">(" << tr("%1 files total").arg(fmtNum(totalFiles));
 		if (totalPages > 1) {
@@ -658,7 +749,7 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 		stream << "</p>\n";
 	}
 
-	if (totalFiles > 0) {
+	if (showFileDetails && totalFiles > 0) {
 		
 		int globalOffset = filePage * filePageSize;
 		int remaining = filePageSize;
@@ -697,18 +788,27 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 			if (totalFiles >= 1000000) noFontSize = 2;
 
 			
-			QList<FileRecord> pageFiles = m_repository->getFileRecordsPaginated(tfi.taskId, taskOffset, taskLimit);
+			
+			bool pageQueryOk = true;
+			QList<FileRecord> pageFiles = m_repository->getFileRecordsPaginated(tfi.taskId, taskOffset, taskLimit, &pageQueryOk);
+			if (!pageQueryOk) {
+				if (queryOk) *queryOk = false;
+				QString error = tr("Failed to query file records");
+				qWarning() << "StatisticsService:" << error;
+				emit errorOccurred(error);
+				return QString();
+			}
 			int displayIndex = taskOffset + 1;  
 			for (const FileRecord& file : pageFiles) {
 				QString displayName = file.fileName;
 				if (displayName.length() > 35) {
-					displayName = displayName.left(32) + "...";
+					displayName = displayName.left(32); if (!displayName.isEmpty() && displayName.at(displayName.size() - 1).isHighSurrogate()) displayName.chop(1); displayName += QStringLiteral("...");
 				}
 
 				stream << "<tr>";
 				stream << "<td align=\"center\"><font size=\"" << noFontSize << "\" color=\"#cccccc\">" << displayIndex++ << "</font></td>";
 				stream << "<td><font color=\"#cccccc\">" << displayName.toHtmlEscaped() << "</font></td>";
-				stream << "<td align=\"center\"><font color=\"#cccccc\">" << (file.fileExtension.isEmpty() ? "-" : file.fileExtension.toUpper()) << "</font></td>";
+				stream << "<td align=\"center\"><font color=\"#cccccc\">" << formatFileExtensionHtml(file.fileExtension) << "</font></td>";
 				stream << "<td align=\"right\"><font color=\"#cccccc\">" << formatBytes(file.fileSize) << "</font></td>";
 				stream << "<td align=\"center\"><font size=\"2\" color=\"#cccccc\">" << (file.checksum.isEmpty() ? "-" : formatChecksumDisplay(file.checksum, file.checksumType).toHtmlEscaped()) << "</font></td>";
 				stream << "<td align=\"center\"><font color=\"#cccccc\">" << (file.checksumDate.isValid() ? file.checksumDate.toString("yyyy-MM-dd HH:mm:ss") : "-") << "</font></td>";
@@ -734,10 +834,22 @@ int StatisticsService::getTotalFileCount(const QStringList& taskIds)
 	
 	qint64 total = 0;
 	if (!m_repository) return 0;
-	for (const QString& taskId : taskIds) {
+	QSet<QString> uniqueIds(taskIds.begin(), taskIds.end());
+	for (const QString& taskId : uniqueIds) {
+		
+		
 		total += m_repository->getFileRecordCount(taskId);
 	}
 	return static_cast<int>(qMin<qint64>(total, (std::numeric_limits<int>::max)()));
+}
+
+static bool areThreadDbsUsable(const QList<QSqlDatabase>& threadDbs)
+{
+	if (threadDbs.isEmpty()) return false;
+	for (const QSqlDatabase& db : threadDbs) {
+		if (!db.isValid() || !db.isOpen()) return false;
+	}
+	return true;
 }
 
 int StatisticsService::getTotalFileCount(const QStringList& taskIds, const QList<QSqlDatabase>& threadDbs)
@@ -745,6 +857,8 @@ int StatisticsService::getTotalFileCount(const QStringList& taskIds, const QList
 	
 	qint64 total = 0;
 	constexpr int BATCH_SIZE = 500;
+	if (taskIds.isEmpty()) return 0;
+	if (!areThreadDbsUsable(threadDbs)) return -1;
 
 	for (int batchStart = 0; batchStart < taskIds.size(); batchStart += BATCH_SIZE) {
 		QStringList batch = taskIds.mid(batchStart, BATCH_SIZE);
@@ -753,14 +867,12 @@ int StatisticsService::getTotalFileCount(const QStringList& taskIds, const QList
 		QString inClause = placeholders.join(",");
 
 		for (const QSqlDatabase& db : threadDbs) {
-			if (!db.isValid() || !db.isOpen()) continue;
 			QSqlQuery query(db);
-			query.prepare(QString("SELECT COUNT(*) FROM file_records WHERE task_id IN (%1) AND (subtask_id IS NULL OR subtask_id = '' OR subtask_id = '0')")
+			query.prepare(QString("SELECT COUNT(*) FROM file_records WHERE task_id IN (%1)")
 				.arg(inClause));
 			for (const QString& id : batch) query.addBindValue(id);
-			if (query.exec() && query.next()) {
-				total += query.value(0).toLongLong();
-			}
+			if (!query.exec() || !query.next()) return -1;
+			total += query.value(0).toLongLong();
 		}
 	}
 	return static_cast<int>(qMin<qint64>(total, (std::numeric_limits<int>::max)()));
@@ -769,10 +881,16 @@ int StatisticsService::getTotalFileCount(const QStringList& taskIds, const QList
 
 
 
-static QList<TaskRecord> queryTasksByIds(const QStringList& taskIds, const QList<QSqlDatabase>& threadDbs)
+static QList<TaskRecord> queryTasksByIds(const QStringList& taskIds, const QList<QSqlDatabase>& threadDbs,
+	bool* queryOk)
 {
 	QList<TaskRecord> results;
-	if (taskIds.isEmpty()) return results;
+	if (queryOk) *queryOk = false;
+	if (taskIds.isEmpty()) {
+		if (queryOk) *queryOk = true;
+		return results;
+	}
+	if (!areThreadDbsUsable(threadDbs)) return results;
 
 	QSet<QString> found;
 	constexpr int BATCH_SIZE = 500;
@@ -784,14 +902,13 @@ static QList<TaskRecord> queryTasksByIds(const QStringList& taskIds, const QList
 		QString inClause = placeholders.join(",");
 
 		for (const QSqlDatabase& db : threadDbs) {
-			if (!db.isValid() || !db.isOpen()) continue;
 			QSqlQuery query(db);
 			query.prepare(QString("SELECT id, name, total_files, success_files, failed_files, skipped_files, "
 				"total_bytes, copied_bytes, copy_duration_ms, avg_speed_mbps, "
 				"created_at, started_at, completed_at, checksum_algorithm, status "
 				"FROM tasks WHERE id IN (%1)").arg(inClause));
 			for (const QString& id : batch) query.addBindValue(id);
-			if (!query.exec()) continue;
+			if (!query.exec()) return QList<TaskRecord>();
 			while (query.next()) {
 				QString id = query.value(0).toString();
 				if (found.contains(id)) continue;
@@ -832,46 +949,58 @@ static QList<TaskRecord> queryTasksByIds(const QStringList& taskIds, const QList
 			if (found.size() >= taskIds.size()) break;
 		}
 	}
+	if (queryOk) *queryOk = true;
 	return results;
 }
 
 
-static QMap<QString, int> queryFormatDistribution(const QString& taskId, const QList<QSqlDatabase>& threadDbs)
+static QMap<QString, int> queryFormatDistribution(const QString& taskId, const QList<QSqlDatabase>& threadDbs,
+	bool* queryOk)
 {
 	QMap<QString, int> dist;
+	if (queryOk) *queryOk = false;
+	if (!areThreadDbsUsable(threadDbs)) return dist;
 	for (const QSqlDatabase& db : threadDbs) {
-		if (!db.isValid() || !db.isOpen()) continue;
 		QSqlQuery query(db);
-		query.prepare("SELECT file_extension, COUNT(*) FROM file_records WHERE task_id = ? AND (subtask_id IS NULL OR subtask_id = '' OR subtask_id = '0') GROUP BY file_extension");
+		query.prepare("SELECT file_extension, COUNT(*) FROM file_records WHERE task_id = ? GROUP BY file_extension");
 		query.addBindValue(taskId);
-		if (!query.exec()) continue;
+		if (!query.exec()) return QMap<QString, int>();
 		while (query.next()) {
 			dist[query.value(0).toString().toLower()] += query.value(1).toInt();
 		}
 	}
+	if (queryOk) *queryOk = true;
 	return dist;
 }
 
 
-static int queryFileRecordCount(const QString& taskId, const QList<QSqlDatabase>& threadDbs)
+static int queryFileRecordCount(const QString& taskId, const QList<QSqlDatabase>& threadDbs, bool* queryOk)
 {
 	int total = 0;
+	if (queryOk) *queryOk = false;
+	if (!areThreadDbsUsable(threadDbs)) return total;
 	for (const QSqlDatabase& db : threadDbs) {
-		if (!db.isValid() || !db.isOpen()) continue;
 		QSqlQuery query(db);
-		query.prepare("SELECT COUNT(*) FROM file_records WHERE task_id = ? AND (subtask_id IS NULL OR subtask_id = '' OR subtask_id = '0')");
+		query.prepare("SELECT COUNT(*) FROM file_records WHERE task_id = ?");
 		query.addBindValue(taskId);
-		if (query.exec() && query.next()) total += query.value(0).toInt();
+		if (!query.exec() || !query.next()) return 0;
+		total += query.value(0).toInt();
 	}
+	if (queryOk) *queryOk = true;
 	return total;
 }
 
 
 static QMap<QString, QMap<QString, SubTaskTimeRecord>> querySubTaskTimeRecordsBatch(
-	const QStringList& taskIds, const QList<QSqlDatabase>& threadDbs)
+	const QStringList& taskIds, const QList<QSqlDatabase>& threadDbs, bool* queryOk)
 {
 	QMap<QString, QMap<QString, SubTaskTimeRecord>> result;
-	if (taskIds.isEmpty()) return result;
+	if (queryOk) *queryOk = false;
+	if (taskIds.isEmpty()) {
+		if (queryOk) *queryOk = true;
+		return result;
+	}
+	if (!areThreadDbsUsable(threadDbs)) return result;
 
 	constexpr int BATCH_SIZE = 500;
 
@@ -882,12 +1011,11 @@ static QMap<QString, QMap<QString, SubTaskTimeRecord>> querySubTaskTimeRecordsBa
 		QString inClause = placeholders.join(",");
 
 		for (const QSqlDatabase& db : threadDbs) {
-			if (!db.isValid() || !db.isOpen()) continue;
 			QSqlQuery query(db);
 			query.prepare(QString("SELECT task_id, subtask_id, started_at, completed_at, duration_ms, avg_speed_mbps "
 				"FROM subtask_time_records WHERE task_id IN (%1)").arg(inClause));
 			for (const QString& id : batch) query.addBindValue(id);
-			if (!query.exec()) continue;
+			if (!query.exec()) return QMap<QString, QMap<QString, SubTaskTimeRecord>>();
 			while (query.next()) {
 				SubTaskTimeRecord rec;
 				QString tid = query.value(0).toString();
@@ -902,27 +1030,50 @@ static QMap<QString, QMap<QString, SubTaskTimeRecord>> querySubTaskTimeRecordsBa
 			}
 		}
 	}
+	if (queryOk) *queryOk = true;
 	return result;
 }
 
 
 static QList<FileRecord> queryFileRecordsPaginated(const QString& taskId, int offset, int limit,
-	const QList<QSqlDatabase>& threadDbs)
+	const QList<QSqlDatabase>& threadDbs, bool* queryOk)
 {
 	QList<FileRecord> results;
+	if (queryOk) *queryOk = false;
+	if (!areThreadDbsUsable(threadDbs)) return results;
+	if (limit <= 0) {
+		if (queryOk) *queryOk = true;
+		return results;
+	}
 	
 	
+	
+	int shardStart = 0;
+	int remaining = limit;
 	for (const QSqlDatabase& db : threadDbs) {
-		if (!db.isValid() || !db.isOpen()) continue;
+		if (remaining <= 0) break;
+
+		QSqlQuery countQuery(db);
+		countQuery.prepare("SELECT COUNT(*) FROM file_records WHERE task_id = ?");
+		countQuery.addBindValue(taskId);
+		if (!countQuery.exec() || !countQuery.next()) return QList<FileRecord>();
+		const int shardCount = countQuery.value(0).toInt();
+		const int shardStartBefore = shardStart;
+		shardStart += shardCount;
+		
+		if (shardStartBefore + shardCount <= offset) continue;
+		const int localOffset = qMax(0, offset - shardStartBefore);
+		const int localLimit = qMin(remaining, shardCount - localOffset);
+
 		QSqlQuery query(db);
 		query.prepare("SELECT id, task_id, subtask_id, file_path, file_name, file_extension, file_size, "
 			"bytes_copied, progress, status, error_message, "
 			"checksum, checksum_type, checksum_date, destination_path, created_date "
-			"FROM file_records WHERE task_id = ? AND (subtask_id IS NULL OR subtask_id = '' OR subtask_id = '0') ORDER BY id LIMIT ? OFFSET ?");
+			"FROM file_records WHERE task_id = ? ORDER BY id LIMIT ? OFFSET ?");
 		query.addBindValue(taskId);
-		query.addBindValue(limit);
-		query.addBindValue(offset);
-		if (!query.exec()) continue;
+		query.addBindValue(localLimit);
+		query.addBindValue(localOffset);
+		if (!query.exec()) return QList<FileRecord>();
 		while (query.next()) {
 			FileRecord fr;
 			fr.id = query.value(0).toLongLong();
@@ -945,8 +1096,10 @@ static QList<FileRecord> queryFileRecordsPaginated(const QString& taskId, int of
 			if (!crd.isEmpty()) fr.createdDate = QDateTime::fromString(crd, Qt::ISODate);
 			results.append(fr);
 		}
-		if (!results.isEmpty()) break; 
+		remaining -= results.size();
 	}
+
+	if (queryOk) *queryOk = true;
 	return results;
 }
 
@@ -966,7 +1119,9 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 	}
 
 	
-	QList<TaskRecord> records = queryTasksByIds(taskIds, threadDbs);
+	bool queryOk = false;
+	QList<TaskRecord> records = queryTasksByIds(taskIds, threadDbs, &queryOk);
+	if (!queryOk) { emit errorOccurred(tr("Failed to query report data")); return QString(); }
 
 	
 	if (reportProgress(progress, cancelFlag, PREVIEW_PHASE_QUERY, tr("Querying data..."))) {
@@ -979,10 +1134,17 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 
 	QStringList recordIds;
 	for (const TaskRecord& r : records) recordIds.append(r.id);
+	const int missingTaskCount = QSet<QString>(taskIds.begin(), taskIds.end()).size()
+		- QSet<QString>(recordIds.begin(), recordIds.end()).size();
+	if (missingTaskCount > 0) {
+		qWarning() << "StatisticsService:" << missingTaskCount
+		           << "selected task(s) unavailable and excluded from preview";
+	}
 	
 	
 	
-	QMap<QString, QMap<QString, SubTaskTimeRecord>> allSubTaskTimes = querySubTaskTimeRecordsBatch(recordIds, threadDbs);
+	QMap<QString, QMap<QString, SubTaskTimeRecord>> allSubTaskTimes = querySubTaskTimeRecordsBatch(recordIds, threadDbs, &queryOk);
+	if (!queryOk) { emit errorOccurred(tr("Failed to query report data")); return QString(); }
 
 	int lastReportedPermille = PREVIEW_PHASE_QUERY;
 	int totalRecords = records.size();
@@ -1000,17 +1162,21 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 		if (record.copyDurationMs > 0) {
 			summary.totalDurationSeconds += record.copyDurationMs / 1000.0;
 		} else {
-			QMap<QString, SubTaskTimeRecord> subRecs = allSubTaskTimes.value(record.id);
-			if (!subRecs.isEmpty()) {
-				summary.totalDurationSeconds += calcDurationFromSubTaskRecords(subRecs);
+			
+			
+			const double subSeconds = calcDurationFromSubTaskRecords(allSubTaskTimes.value(record.id));
+			if (subSeconds > 0.0) {
+				summary.totalDurationSeconds += subSeconds;
 			} else if (record.startedAt.isValid() && record.completedAt.isValid()) {
 				summary.totalDurationSeconds += record.startedAt.msecsTo(record.completedAt) / 1000.0;
 			}
 		}
-		QMap<QString, int> taskFormats = queryFormatDistribution(record.id, threadDbs);
+		QMap<QString, int> taskFormats = queryFormatDistribution(record.id, threadDbs, &queryOk);
+		if (!queryOk) { emit errorOccurred(tr("Failed to query report data")); return QString(); }
 		mergeFormatDistribution(summary.formatDistribution, taskFormats);
 
 		TaskStatistics stats = TaskStatistics::fromTaskRecord(record);
+		applyTaskRowDurationFallback(stats, allSubTaskTimes.value(record.id));
 		stats.formatDistribution = taskFormats;
 		taskStats.append(stats);
 
@@ -1056,7 +1222,8 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 	int preHtmlBase = PREVIEW_PHASE_QUERY + PREVIEW_PHASE_STATS;
 	for (int ti = 0; ti < sortedTaskIds.size(); ++ti) {
 		const QString& taskId = sortedTaskIds[ti];
-		int count = queryFileRecordCount(taskId, threadDbs);
+		int count = queryFileRecordCount(taskId, threadDbs, &queryOk);
+		if (!queryOk) { emit errorOccurred(tr("Failed to query report data")); return QString(); }
 		if (count > 0) {
 			taskFileInfos.append({ taskId, taskNameMap.value(taskId), count, taskAlgoMap.value(taskId, ChecksumAlgorithm::XXH64) });
 			totalFiles += count;
@@ -1077,7 +1244,8 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 	const qint64 totalPages64 = (totalFiles + filePageSize - 1) / filePageSize;
 	int totalPages = static_cast<int>(qMin<qint64>(qMax<qint64>(totalPages64, 1),
 	                                              (std::numeric_limits<int>::max)()));
-	if (filePage < 0) filePage = 0;
+	const bool showFileDetails = (filePage >= 0);
+		if (filePage < 0) filePage = 0;
 	if (filePage >= totalPages) filePage = totalPages - 1;
 
 	
@@ -1086,6 +1254,11 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 	if (filePage == 0) {
 		stream << "<p align=\"center\"><font size=\"5\" color=\"#ffffff\"><b>" << tr("Task Summary Report (Preview)") << "</b></font></p>\n";
 		stream << "<hr color=\"#3c3c3c\">\n";
+		if (missingTaskCount > 0) {
+			stream << "<p><font color=\"#e8a855\"><b>"
+			       << tr("Warning: %1 selected task(s) were unavailable and excluded from this report.").arg(missingTaskCount)
+			       << "</b></font></p>\n";
+		}
 
 		stream << "<p><font size=\"3\" color=\"#e8a855\"><b>" << tr("Overall Statistics") << "</b></font></p>\n";
 		stream << "<table width=\"100%\" border=\"1\" cellspacing=\"0\" cellpadding=\"8\" bgcolor=\"#1e1e1e\" bordercolor=\"#3c3c3c\">\n";
@@ -1148,7 +1321,7 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 	}
 
 	
-	if (totalFiles > 0) {
+	if (showFileDetails && totalFiles > 0) {
 		stream << "<p><font size=\"3\" color=\"#e8a855\"><b>" << tr("File Details") << "</b></font>";
 		stream << " <font color=\"#909090\" size=\"2\">(" << tr("%1 files total").arg(fmtNum(totalFiles));
 		if (totalPages > 1) {
@@ -1158,7 +1331,7 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 		stream << "</p>\n";
 	}
 
-	if (totalFiles > 0) {
+	if (showFileDetails && totalFiles > 0) {
 		int globalOffset = filePage * filePageSize;
 		int remaining = filePageSize;
 		int globalIndex = 0;
@@ -1199,7 +1372,8 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 			int noFontSize = 3;
 			if (totalFiles >= 1000000) noFontSize = 2;
 
-			QList<FileRecord> pageFiles = queryFileRecordsPaginated(tfi.taskId, taskOffset, taskLimit, threadDbs);
+			QList<FileRecord> pageFiles = queryFileRecordsPaginated(tfi.taskId, taskOffset, taskLimit, threadDbs, &queryOk);
+			if (!queryOk) { emit errorOccurred(tr("Failed to query report data")); return QString(); }
 			int displayIndex = taskOffset + 1;
 			for (const FileRecord& file : pageFiles) {
 				
@@ -1216,12 +1390,12 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 
 				QString displayName = file.fileName;
 				if (displayName.length() > 35) {
-					displayName = displayName.left(32) + "...";
+					displayName = displayName.left(32); if (!displayName.isEmpty() && displayName.at(displayName.size() - 1).isHighSurrogate()) displayName.chop(1); displayName += QStringLiteral("...");
 				}
 				stream << "<tr>";
 				stream << "<td align=\"center\"><font size=\"" << noFontSize << "\" color=\"#cccccc\">" << displayIndex++ << "</font></td>";
 				stream << "<td><font color=\"#cccccc\">" << displayName.toHtmlEscaped() << "</font></td>";
-				stream << "<td align=\"center\"><font color=\"#cccccc\">" << (file.fileExtension.isEmpty() ? "-" : file.fileExtension.toUpper()) << "</font></td>";
+				stream << "<td align=\"center\"><font color=\"#cccccc\">" << formatFileExtensionHtml(file.fileExtension) << "</font></td>";
 				stream << "<td align=\"right\"><font color=\"#cccccc\">" << formatBytes(file.fileSize) << "</font></td>";
 				stream << "<td align=\"center\"><font size=\"2\" color=\"#cccccc\">" << (file.checksum.isEmpty() ? "-" : formatChecksumDisplay(file.checksum, file.checksumType).toHtmlEscaped()) << "</font></td>";
 				stream << "<td align=\"center\"><font color=\"#cccccc\">" << (file.checksumDate.isValid() ? file.checksumDate.toString("yyyy-MM-dd HH:mm:ss") : "-") << "</font></td>";
@@ -1247,19 +1421,32 @@ QString StatisticsService::generatePreviewHTML(const QStringList& taskIds, int f
 	return html;
 }
 
-QString StatisticsService::generateSummaryReportHTML(const QStringList& taskIds)
+QString StatisticsService::generateSummaryReportHTML(const QStringList& taskIds, bool* queryOk)
 {
-	if (!m_repository) return QString();
+	if (taskIds.isEmpty()) {
+		if (queryOk) *queryOk = false;
+		emit errorOccurred(tr("Invalid report preview parameters"));
+		return QString();
+	}
+	if (!m_repository) {
+		if (queryOk) *queryOk = false;
+		return QString();
+	}
 	QString html;
 	QTextStream stream(&html);
 
 	
-	QList<TaskStatistics> taskStats = getTaskStatistics(taskIds);
+	bool statsOk = false;
+	QList<TaskStatistics> taskStats = getTaskStatistics(taskIds, &statsOk);
+	if (queryOk) *queryOk = statsOk;
+	if (!statsOk) return QString();
 
 	QStringList sortedTaskIds;
 	for (const TaskStatistics& stats : taskStats) {
 		sortedTaskIds.append(stats.taskId);
 	}
+	const int missingTaskCount = QSet<QString>(taskIds.begin(), taskIds.end()).size()
+		- QSet<QString>(sortedTaskIds.begin(), sortedTaskIds.end()).size();
 
 	QMap<QString, QMap<QString, SubTaskTimeRecord>> allSubTaskTimes = m_repository->getSubTaskTimeRecordsBatch(sortedTaskIds);
 
@@ -1275,9 +1462,10 @@ QString StatisticsService::generateSummaryReportHTML(const QStringList& taskIds)
 		if (stats.durationMs > 0) {
 			summary.totalDurationSeconds += stats.durationMs / 1000.0;
 		} else {
-			QMap<QString, SubTaskTimeRecord> subRecs = allSubTaskTimes.value(stats.taskId);
-			if (!subRecs.isEmpty()) {
-				summary.totalDurationSeconds += calcDurationFromSubTaskRecords(subRecs);
+			
+			const double subSeconds = calcDurationFromSubTaskRecords(allSubTaskTimes.value(stats.taskId));
+			if (subSeconds > 0.0) {
+				summary.totalDurationSeconds += subSeconds;
 			} else if (stats.startedAt.isValid() && stats.completedAt.isValid()) {
 				summary.totalDurationSeconds += stats.startedAt.msecsTo(stats.completedAt) / 1000.0;
 			}
@@ -1309,7 +1497,12 @@ QString StatisticsService::generateSummaryReportHTML(const QStringList& taskIds)
 	stream << "        </div>\n";
 
 	
-	stream << "        <h2>" << tr("Overall Statistics") << "</h2>\n";
+	if (missingTaskCount > 0) {
+				stream << "        <p style=\"color:#b26a00;\"><b>"
+				       << tr("Warning: %1 selected task(s) were unavailable and excluded from this report.").arg(missingTaskCount)
+				       << "</b></p>\n";
+			}
+			stream << "        <h2>" << tr("Overall Statistics") << "</h2>\n";
 	stream << "        <table width=\"100%\">\n";
 	stream << "            <tr><th>" << tr("Tasks") << "</th><th>" << tr("Total Files") << "</th><th>" << tr("Total Size") << "</th><th>" << tr("Total Duration") << "</th><th>" << tr("Avg Speed") << "</th></tr>\n";
 	stream << "            <tr>";
@@ -1366,7 +1559,14 @@ QString StatisticsService::generateSummaryReportHTML(const QStringList& taskIds)
 		QString taskName = taskNameMap.value(taskId);
 		if (taskName.isEmpty()) continue;
 
-		int fileCount = m_repository->getPrimaryFileRecordCount(taskId);
+		
+		bool countOk = true;
+		int fileCount = m_repository->getFileRecordCount(taskId, &countOk);
+		if (!countOk) {
+			if (queryOk) *queryOk = false;
+			emit errorOccurred(tr("Failed to query file records"));
+			return QString();
+		}
 		if (fileCount == 0) continue;
 
 		stream << "        <div class=\"task-section\">\n";
@@ -1379,14 +1579,18 @@ QString StatisticsService::generateSummaryReportHTML(const QStringList& taskIds)
 		int fileIndex = 1;
 		for (int offset = 0; offset < fileCount; offset += batchSize) {
 			
-			
-			
-			QList<FileRecord> batch = m_repository->getPrimaryFileRecordsPaginated(taskId, offset, batchSize);
+			bool batchOk = true;
+			QList<FileRecord> batch = m_repository->getFileRecordsPaginated(taskId, offset, batchSize, &batchOk);
+			if (!batchOk) {
+				if (queryOk) *queryOk = false;
+				emit errorOccurred(tr("Failed to query file records"));
+				return QString();
+			}
 			for (const FileRecord& file : batch) {
 				stream << "                <tr>";
 				stream << "<td>" << fileIndex++ << "</td>";
 				stream << "<td style=\"text-align:left\">" << file.fileName.toHtmlEscaped() << "</td>";
-				stream << "<td>" << (file.fileExtension.isEmpty() ? "-" : file.fileExtension.toUpper()) << "</td>";
+				stream << "<td>" << formatFileExtensionHtml(file.fileExtension) << "</td>";
 				stream << "<td>" << formatBytes(file.fileSize) << "</td>";
 				stream << "<td class=\"checksum\">" << (file.checksum.isEmpty() ? "-" : formatChecksumDisplay(file.checksum, file.checksumType).toHtmlEscaped()) << "</td>";
 				stream << "<td>" << (file.checksumDate.isValid() ? file.checksumDate.toString("yyyy-MM-dd HH:mm:ss") : "-") << "</td>";
@@ -1416,27 +1620,54 @@ bool StatisticsService::exportSummaryReport(const QString& outputPath, const QSt
 		emit errorOccurred(error);
 		return false;
 	}
-
-	
-	int totalFiles = getTotalFileCount(taskIds);
-	if (totalFiles > 10000) {
-		
-		QStringList files = exportSummaryReportSplit(outputPath, taskIds, 10000);
-		return !files.isEmpty();
+	if (taskIds.isEmpty()) {
+		emit errorOccurred(tr("Invalid report export parameters"));
+		return false;
+	}
+	if (!m_repository) {
+		emit errorOccurred(tr("Repository not available"));
+		return false;
 	}
 
-	
-	QString html = generateSummaryReportHTML(taskIds);
-
-	if (html.isEmpty()) {
-		QString error = "Failed to generate report content";
+	bool tasksOk = false;
+	const QList<TaskRecord> selectedTasks = m_repository
+		? m_repository->getTasksByIds(taskIds, &tasksOk) : QList<TaskRecord>();
+	if (!tasksOk || selectedTasks.isEmpty()) {
+		const QString error = tasksOk ? tr("None of the selected tasks are available")
+			: tr("Failed to query selected tasks");
 		qWarning() << "StatisticsService:" << error;
 		emit errorOccurred(error);
 		return false;
 	}
 
 	
-	QFile file(outputPath);
+	int totalFiles = getTotalFileCount(taskIds);
+	if (totalFiles > 10000) {
+		
+		
+		
+		QStringList files = exportSummaryReportSplit(outputPath, taskIds, 10000);
+		return !files.isEmpty();
+	}
+
+	
+	bool queryOk = false;
+	QString html = generateSummaryReportHTML(taskIds, &queryOk);
+
+	
+	QString normalizedPath = outputPath;
+	QString basePath = normalizedPath;
+	if (basePath.endsWith(".html", Qt::CaseInsensitive)) basePath.chop(5);
+	else if (basePath.endsWith(".htm", Qt::CaseInsensitive)) basePath.chop(4);
+	normalizedPath = basePath + QStringLiteral(".html");
+
+	if (!queryOk || html.isEmpty()) {
+		
+		if (queryOk) emit errorOccurred(tr("Failed to generate report content"));
+		return false;
+	}
+
+	QFile file(normalizedPath);
 	if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
 		QString error = QString("Failed to open file for writing: %1").arg(file.errorString());
 		qWarning() << "StatisticsService:" << error;
@@ -1457,8 +1688,8 @@ bool StatisticsService::exportSummaryReport(const QString& outputPath, const QSt
 	}
 	file.close();
 
-	qDebug() << "StatisticsService: Report exported to" << outputPath;
-	emit reportGenerated(outputPath);
+	qDebug() << "StatisticsService: Report exported to" << normalizedPath;
+	emit reportGenerated(normalizedPath);
 	return true;
 }
 
@@ -1468,15 +1699,31 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 	if (maxFilesPerReport <= 0) maxFilesPerReport = 10000;
 
 	QStringList generatedFiles;
+	const bool showFileDetails = true; 
 
-	if (outputPath.isEmpty() || taskIds.isEmpty()) return generatedFiles;
+	if (outputPath.isEmpty() || taskIds.isEmpty()) {
+		
+		emit errorOccurred(tr("Invalid report export parameters"));
+		return generatedFiles;
+	}
 
 	
-	QList<TaskStatistics> taskStats = getTaskStatistics(taskIds);
+	bool queryOk = false;
+	QList<TaskStatistics> taskStats = getTaskStatistics(taskIds, &queryOk);
+	if (!queryOk) {
+		emit errorOccurred(tr("Failed to query selected tasks"));
+		return generatedFiles;
+	}
+	if (taskStats.isEmpty()) {
+		emit errorOccurred(tr("None of the selected tasks are available"));
+		return generatedFiles;
+	}
 	QStringList sortedTaskIds;
 	for (const TaskStatistics& stats : taskStats) {
 		sortedTaskIds.append(stats.taskId);
 	}
+	const int missingTaskCount = QSet<QString>(taskIds.begin(), taskIds.end()).size()
+		- QSet<QString>(sortedTaskIds.begin(), sortedTaskIds.end()).size();
 
 	QMap<QString, QMap<QString, SubTaskTimeRecord>> allSubTaskTimes = m_repository->getSubTaskTimeRecordsBatch(sortedTaskIds);
 
@@ -1492,9 +1739,10 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 		if (stats.durationMs > 0) {
 			summary.totalDurationSeconds += stats.durationMs / 1000.0;
 		} else {
-			QMap<QString, SubTaskTimeRecord> subRecs = allSubTaskTimes.value(stats.taskId);
-			if (!subRecs.isEmpty()) {
-				summary.totalDurationSeconds += calcDurationFromSubTaskRecords(subRecs);
+			
+			const double subSeconds = calcDurationFromSubTaskRecords(allSubTaskTimes.value(stats.taskId));
+			if (subSeconds > 0.0) {
+				summary.totalDurationSeconds += subSeconds;
 			} else if (stats.startedAt.isValid() && stats.completedAt.isValid()) {
 				summary.totalDurationSeconds += stats.startedAt.msecsTo(stats.completedAt) / 1000.0;
 			}
@@ -1516,7 +1764,12 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 	for (const QString& taskId : sortedTaskIds) {
 		
 		
-		int count = m_repository->getPrimaryFileRecordCount(taskId);
+		bool countOk = true;
+		int count = m_repository->getFileRecordCount(taskId, &countOk);
+		if (!countOk) {
+			emit errorOccurred(tr("Failed to query file records"));
+			return generatedFiles;
+		}
 		taskFileInfos.append({ taskId, taskNameMap.value(taskId), count, taskAlgoMap.value(taskId, ChecksumAlgorithm::XXH64) });
 		totalFiles += count;
 	}
@@ -1552,6 +1805,11 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 		
 		if (partIndex == 0) {
 			
+			if (missingTaskCount > 0) {
+				stream << "        <p style=\"color:#b26a00;\"><b>"
+				       << tr("Warning: %1 selected task(s) were unavailable and excluded from this report.").arg(missingTaskCount)
+				       << "</b></p>\n";
+			}
 			stream << "        <h2>" << tr("Overall Statistics") << "</h2>\n";
 			stream << "        <table width=\"100%\">\n";
 			stream << "            <tr><th>" << tr("Tasks") << "</th><th>" << tr("Total Files") << "</th><th>" << tr("Total Size") << "</th><th>" << tr("Total Duration") << "</th><th>" << tr("Avg Speed") << "</th></tr>\n";
@@ -1616,8 +1874,12 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 		}
 		QFile file(filePath);
 		if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+			qWarning() << "StatisticsService: Failed to open split report:" << filePath << file.errorString();
+			for (const QString& generatedFile : generatedFiles) {
+				QFile::remove(generatedFile);
+			}
 			emit errorOccurred(tr("Failed to create file: %1").arg(filePath));
-			continue;
+			return QStringList();
 		}
 
 		QTextStream stream(&file);
@@ -1630,7 +1892,7 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 	int partStartFile = part * maxFilesPerReport;
 	int partEndFile = qMin(partStartFile + maxFilesPerReport, totalFiles);
 	
-	if (totalFiles > 0) {
+	if (showFileDetails && totalFiles > 0) {
 		stream << "        <h2>" << tr("File Details") << " (" << (partStartFile + 1) << " - " << partEndFile << " / " << fmtNum(totalFiles) << ")</h2>\n";
 	} else {
 		stream << "        <h2>" << tr("File Details") << " (0)</h2>\n";
@@ -1642,7 +1904,7 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 		for (const TaskFileInfo& tfi : taskFileInfos) {
 			if (remaining <= 0) break;
 
-			if (globalIndex + tfi.fileCount <= partStartFile) {
+			if (tfi.fileCount <= 0 || globalIndex + tfi.fileCount <= partStartFile) {
 				globalIndex += tfi.fileCount;
 				continue;
 			}
@@ -1659,14 +1921,25 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 			stream << "                <tr><th width=\"5%\">" << tr("No.") << "</th><th width=\"30%\">" << tr("File Name") << "</th><th width=\"7%\">" << tr("Format") << "</th><th width=\"8%\">" << tr("Size") << "</th><th width=\"35%\">" << tr("Checksum") << " (" << checksumAlgorithmDisplayName(tfi.algo) << ")</th><th width=\"15%\">" << tr("Completed Time") << "</th></tr>\n";
 
 			
-			
-			QList<FileRecord> pageFiles = m_repository->getPrimaryFileRecordsPaginated(tfi.taskId, taskOffset, taskLimit);
+			bool pageOk = true;
+			QList<FileRecord> pageFiles = m_repository->getFileRecordsPaginated(tfi.taskId, taskOffset, taskLimit, &pageOk);
+			if (!pageOk) {
+				
+				
+				file.close();
+				QFile::remove(filePath);
+				for (const QString& f : generatedFiles) {
+					QFile::remove(f);
+				}
+				emit errorOccurred(tr("Failed to query file records"));
+				return QStringList();
+			}
 			int displayIndex = taskOffset + 1;
 			for (const FileRecord& fr : pageFiles) {
 				stream << "                <tr>";
 				stream << "<td>" << displayIndex++ << "</td>";
 				stream << "<td style=\"text-align:left\">" << fr.fileName.toHtmlEscaped() << "</td>";
-				stream << "<td>" << (fr.fileExtension.isEmpty() ? "-" : fr.fileExtension.toUpper()) << "</td>";
+				stream << "<td>" << formatFileExtensionHtml(fr.fileExtension) << "</td>";
 				stream << "<td>" << formatBytes(fr.fileSize) << "</td>";
 				stream << "<td class=\"checksum\">" << (fr.checksum.isEmpty() ? "-" : formatChecksumDisplay(fr.checksum, fr.checksumType).toHtmlEscaped()) << "</td>";
 				stream << "<td>" << (fr.checksumDate.isValid() ? fr.checksumDate.toString("yyyy-MM-dd HH:mm:ss") : "-") << "</td>";
@@ -1713,9 +1986,16 @@ bool StatisticsService::exportSummaryReport(const QString& outputPath, const QSt
 	const ProgressCallback& progress,
 	const std::atomic<bool>* cancelFlag)
 {
-	if (outputPath.isEmpty()) return false;
+	if (outputPath.isEmpty()) {
+		emit errorOccurred(tr("Output path is empty"));
+		return false;
+	}
 
 	int totalFiles = getTotalFileCount(taskIds, threadDbs);
+	if (totalFiles < 0) {
+		emit errorOccurred(tr("Failed to query file records"));
+		return false;
+	}
 	QStringList files = exportSummaryReportSplit(outputPath, taskIds, threadDbs,
 		totalFiles > 10000 ? 10000 : totalFiles + 1, progress, cancelFlag);
 	return !files.isEmpty();
@@ -1729,7 +2009,11 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 	if (maxFilesPerReport <= 0) maxFilesPerReport = 10000;
 
 	QStringList generatedFiles;
-	if (outputPath.isEmpty() || taskIds.isEmpty()) return generatedFiles;
+	const bool showFileDetails = true; 
+	if (outputPath.isEmpty() || taskIds.isEmpty()) {
+		emit errorOccurred(tr("Invalid report export parameters"));
+		return generatedFiles;
+	}
 
 	
 	if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
@@ -1737,14 +2021,27 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 	}
 
 	
-	QList<TaskRecord> records = queryTasksByIds(taskIds, threadDbs);
+	bool queryOk = false;
+	QList<TaskRecord> records = queryTasksByIds(taskIds, threadDbs, &queryOk);
+	if (!queryOk) {
+		emit errorOccurred(tr("Failed to query report data"));
+		return generatedFiles;
+	}
+	if (records.isEmpty()) {
+		emit errorOccurred(tr("None of the selected tasks are available"));
+		return generatedFiles;
+	}
 
 	SummaryStatistics summary;
 	QList<TaskStatistics> taskStats;
 
 	QStringList recordIds;
 	for (const TaskRecord& r : records) recordIds.append(r.id);
-	QMap<QString, QMap<QString, SubTaskTimeRecord>> allSubTaskTimes = querySubTaskTimeRecordsBatch(recordIds, threadDbs);
+	QMap<QString, QMap<QString, SubTaskTimeRecord>> allSubTaskTimes = querySubTaskTimeRecordsBatch(recordIds, threadDbs, &queryOk);
+	if (!queryOk) {
+		emit errorOccurred(tr("Failed to query report data"));
+		return generatedFiles;
+	}
 
 	int lastReportedPermille = 0;
 	int totalRecords = records.size();
@@ -1764,16 +2061,23 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 		} else {
 			
 			
-			QMap<QString, SubTaskTimeRecord> subRecs = allSubTaskTimes.value(record.id);
-			if (!subRecs.isEmpty()) {
-				summary.totalDurationSeconds += calcDurationFromSubTaskRecords(subRecs);
+			
+			
+			const double subSeconds = calcDurationFromSubTaskRecords(allSubTaskTimes.value(record.id));
+			if (subSeconds > 0.0) {
+				summary.totalDurationSeconds += subSeconds;
 			} else if (record.startedAt.isValid() && record.completedAt.isValid()) {
 				summary.totalDurationSeconds += record.startedAt.msecsTo(record.completedAt) / 1000.0;
 			}
 		}
-		QMap<QString, int> taskFormats = queryFormatDistribution(record.id, threadDbs);
+		QMap<QString, int> taskFormats = queryFormatDistribution(record.id, threadDbs, &queryOk);
+		if (!queryOk) {
+		emit errorOccurred(tr("Failed to query report data"));
+		return generatedFiles;
+	}
 		mergeFormatDistribution(summary.formatDistribution, taskFormats);
 		TaskStatistics stats = TaskStatistics::fromTaskRecord(record);
+		applyTaskRowDurationFallback(stats, allSubTaskTimes.value(record.id));
 		stats.formatDistribution = taskFormats;
 		taskStats.append(stats);
 
@@ -1800,6 +2104,8 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 
 	QStringList sortedTaskIds;
 	for (const TaskStatistics& stats : taskStats) sortedTaskIds.append(stats.taskId);
+	const int missingTaskCount = QSet<QString>(taskIds.begin(), taskIds.end()).size()
+		- QSet<QString>(sortedTaskIds.begin(), sortedTaskIds.end()).size();
 
 	struct TaskFileInfo { QString taskId; QString taskName; int fileCount; ChecksumAlgorithm algo; };
 	QList<TaskFileInfo> taskFileInfos;
@@ -1809,7 +2115,11 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 	QHash<QString, ChecksumAlgorithm> taskAlgoMap;
 	for (const TaskRecord& record : records) taskAlgoMap[record.id] = record.checksumAlgorithm;
 	for (const QString& taskId : sortedTaskIds) {
-		int count = queryFileRecordCount(taskId, threadDbs);
+		int count = queryFileRecordCount(taskId, threadDbs, &queryOk);
+		if (!queryOk) {
+		emit errorOccurred(tr("Failed to query report data"));
+		return generatedFiles;
+	}
 		taskFileInfos.append({ taskId, taskNameMap.value(taskId), count, taskAlgoMap.value(taskId, ChecksumAlgorithm::XXH64) });
 		totalFiles += count;
 	}
@@ -1839,6 +2149,11 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 		stream << "        </div>\n";
 
 		if (partIndex == 0) {
+			if (missingTaskCount > 0) {
+				stream << "        <p style=\"color:#b26a00;\"><b>"
+				       << tr("Warning: %1 selected task(s) were unavailable and excluded from this report.").arg(missingTaskCount)
+				       << "</b></p>\n";
+			}
 			stream << "        <h2>" << tr("Overall Statistics") << "</h2>\n";
 			stream << "        <table width=\"100%\">\n";
 			stream << "            <tr><th>" << tr("Tasks") << "</th><th>" << tr("Total Files") << "</th><th>" << tr("Total Size") << "</th><th>" << tr("Total Duration") << "</th><th>" << tr("Avg Speed") << "</th></tr>\n";
@@ -1918,7 +2233,14 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 			filePath = QString("%1_%2%3").arg(basePath).arg(part + 1, digits, 10, QChar('0')).arg(ext);
 		}
 		QFile file(filePath);
-		if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) continue;
+		if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+			qWarning() << "StatisticsService: Failed to open split report:" << filePath << file.errorString();
+			for (const QString& f : generatedFiles) {
+				QFile::remove(f);
+			}
+			emit errorOccurred(tr("Failed to create file: %1").arg(filePath));
+			return QStringList();
+		}
 
 		QTextStream stream(&file);
 		stream.setEncoding(QStringConverter::Utf8);
@@ -1941,7 +2263,7 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 		int partEndFile = qMin(partStartFile + maxFilesPerReport, totalFiles);
 		int partFileCount = partEndFile - partStartFile;
 		
-		if (totalFiles > 0) {
+		if (showFileDetails && totalFiles > 0) {
 			stream << "        <h2>" << tr("File Details") << " (" << (partStartFile + 1) << " - " << partEndFile << " / " << fmtNum(totalFiles) << ")</h2>\n";
 		} else {
 			stream << "        <h2>" << tr("File Details") << " (0)</h2>\n";
@@ -1955,7 +2277,7 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 
 		for (const TaskFileInfo& tfi : taskFileInfos) {
 			if (remaining <= 0) break;
-			if (globalIndex + tfi.fileCount <= partStartFile) {
+			if (tfi.fileCount <= 0 || globalIndex + tfi.fileCount <= partStartFile) {
 				globalIndex += tfi.fileCount;
 				continue;
 			}
@@ -1979,7 +2301,16 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 			stream << "            <table width=\"100%\">\n";
 			stream << "                <tr><th width=\"5%\">" << tr("No.") << "</th><th width=\"30%\">" << tr("File Name") << "</th><th width=\"7%\">" << tr("Format") << "</th><th width=\"8%\">" << tr("Size") << "</th><th width=\"35%\">" << tr("Checksum") << " (" << checksumAlgorithmDisplayName(tfi.algo) << ")</th><th width=\"15%\">" << tr("Completed Time") << "</th></tr>\n";
 
-			QList<FileRecord> pageFiles = queryFileRecordsPaginated(tfi.taskId, taskOffset, taskLimit, threadDbs);
+			QList<FileRecord> pageFiles = queryFileRecordsPaginated(tfi.taskId, taskOffset, taskLimit, threadDbs, &queryOk);
+			if (!queryOk) {
+				file.close();
+				QFile::remove(filePath);
+				for (const QString& f : generatedFiles) {
+					QFile::remove(f);
+				}
+				emit errorOccurred(tr("Failed to query file records"));
+				return QStringList();
+			}
 			int displayIndex = taskOffset + 1;
 			for (const FileRecord& fr : pageFiles) {
 				
@@ -2001,7 +2332,7 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 				stream << "                <tr>";
 				stream << "<td>" << displayIndex++ << "</td>";
 				stream << "<td style=\"text-align:left\">" << fr.fileName.toHtmlEscaped() << "</td>";
-				stream << "<td>" << (fr.fileExtension.isEmpty() ? "-" : fr.fileExtension.toUpper()) << "</td>";
+				stream << "<td>" << formatFileExtensionHtml(fr.fileExtension) << "</td>";
 				stream << "<td>" << formatBytes(fr.fileSize) << "</td>";
 				stream << "<td class=\"checksum\">" << (fr.checksum.isEmpty() ? "-" : formatChecksumDisplay(fr.checksum, fr.checksumType).toHtmlEscaped()) << "</td>";
 				stream << "<td>" << (fr.checksumDate.isValid() ? fr.checksumDate.toString("yyyy-MM-dd HH:mm:ss") : "-") << "</td>";
@@ -2047,6 +2378,7 @@ QStringList StatisticsService::exportSummaryReportSplit(const QString& outputPat
 		}
 	}
 
+	if (!generatedFiles.isEmpty()) emit reportGenerated(generatedFiles.first());
 	return generatedFiles;
 }
 

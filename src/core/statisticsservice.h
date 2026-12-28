@@ -40,7 +40,7 @@ public:
     SummaryStatistics calculateSummary(const QStringList& taskIds);
 
       
-    QList<TaskStatistics> getTaskStatistics(const QStringList& taskIds);
+    QList<TaskStatistics> getTaskStatistics(const QStringList& taskIds, bool* queryOk = nullptr);
 
       
     QMap<QString, int> getFileFormatDistribution(const QStringList& taskIds);
@@ -48,10 +48,11 @@ public:
     
 
       
-    QString generateSummaryReportHTML(const QStringList& taskIds);
+    QString generateSummaryReportHTML(const QStringList& taskIds, bool* queryOk = nullptr);
 
       
-    QString generatePreviewHTML(const QStringList& taskIds, int filePage = 0, int filePageSize = 100);
+    QString generatePreviewHTML(const QStringList& taskIds, int filePage = 0, int filePageSize = 100,
+                                bool* queryOk = nullptr);
 
       
     QString generatePreviewHTML(const QStringList& taskIds, int filePage, int filePageSize,

@@ -46,6 +46,12 @@ QString getDiskDisplayName(const QString& path);
   
 bool isPathSafe(const QString& path, const QString& basePath = QString());
 
+  
+bool isDirectoryTreeReadable(const QString& path, QString* unreadableDir = nullptr);
+
+  
+QString toWin32ExtendedPath(const QString& path);
+
 } 
 
 #endif 

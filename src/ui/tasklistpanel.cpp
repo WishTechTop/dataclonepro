@@ -69,8 +69,8 @@ class HardDeleteWorker : public QObject
 {
 	Q_OBJECT
 public:
-	HardDeleteWorker(const QStringList& taskIds, const QStringList& dbPaths, TaskManager* taskManager = nullptr, QObject* parent = nullptr)
-		: QObject(parent), m_taskIds(taskIds), m_dbPaths(dbPaths), m_taskManager(taskManager) {
+	HardDeleteWorker(const QStringList& taskIds, const QStringList& dbPaths, QObject* parent = nullptr)
+		: QObject(parent), m_taskIds(taskIds), m_dbPaths(dbPaths) {
 		m_dbPaths.removeDuplicates();
 	}
 
@@ -96,6 +96,7 @@ signals:
 	void vacuumProgress(int done, int total);
 	void vacuumFinished();
 	void cancelled();
+	void pendingDbSaveRetryRequested();
 
 public slots:
 	void doWork();
@@ -103,7 +104,6 @@ public slots:
 private:
 	QStringList m_taskIds;
 	QStringList m_dbPaths;
-	TaskManager* m_taskManager;
 	QAtomicInt m_cancelled{ 0 };
 	QAtomicInt m_deletedCount{ 0 };
 	QAtomicInt m_preservedCount{ 0 };
@@ -191,6 +191,19 @@ static QString getPathWithoutDrive(const QString& path)
 #endif
 
 	return normalizedPath;
+}
+
+
+
+
+
+static Task::Status queuedTaskRestoreStatus(const Task* task)
+{
+	const Task::Status previous = task->getPreviousStatus();
+	if (previous == Task::Status::Scanning && !task->hasRunningWorkers()) {
+		return Task::Status::Pending;
+	}
+	return previous;
 }
 
 
@@ -492,7 +505,8 @@ void TaskListPanel::prepareShutdown()
 		m_pendingArchiveTaskIds.clear();
 		m_pendingSoftDeleteTaskIds.clear();
 		m_pendingRetryCount.clear();
-		m_cancelBgDeleteRequested.store(false); 
+		
+		
 		m_retryInProgress.store(false);         
 	}
 	else {
@@ -706,6 +720,7 @@ void TaskListPanel::showFileDetailsLazy(const QString& taskId, const QStringList
 
 	
 	m_progressView->setSubTasksLazyDeferred(placeholderInfos, pageFetcher);
+	const int lazyGeneration = m_progressView->getLazyGeneration();
 
 	
 	int pageSize = m_progressView->getFileListPageSize();
@@ -732,16 +747,22 @@ void TaskListPanel::showFileDetailsLazy(const QString& taskId, const QStringList
 	
 	
 	auto shutdownFlag = m_shutdownFlag;  
-	(void)QtConcurrent::run([self, shutdownFlag, dbFilePath, capturedTaskId, capturedDestPaths, checksumAlgorithm, totalBytes, numDests, pageSize, subTaskTimes]() {
+	(void)QtConcurrent::run([self, shutdownFlag, dbFilePath, capturedTaskId, capturedDestPaths, checksumAlgorithm, totalBytes, numDests, pageSize, subTaskTimes, lazyGeneration]() {
 		ShardManager::ThreadDbScope dbScope;
 		if (!self || shutdownFlag->load(std::memory_order_acquire)) return;
 		QList<int> fileCounts;
+		QList<int> successFileCounts;
+		QList<int> failedFileCounts;
 		QList<qint64> fileSizes;
+		QList<qint64> failedFileSizes;
+		QList<qint64> copiedFileSizes;
 		QList<FileProgress> firstPageData;
 
 		if (dbFilePath.isEmpty()) {
 			fileCounts.fill(0, numDests);
 			fileSizes.fill(0, numDests);
+			failedFileSizes.fill(0, numDests);
+			copiedFileSizes.fill(0, numDests);
 		}
 		else {
 			QString lazyConnName;
@@ -750,11 +771,26 @@ void TaskListPanel::showFileDetailsLazy(const QString& taskId, const QStringList
 				if (threadDb.isValid() && threadDb.isOpen()) {
 					lazyConnName = threadDb.connectionName();
 					QMap<QString, int> subtaskCounts;
+					QMap<QString, int> subtaskSuccessCounts;
+					QMap<QString, int> subtaskFailedCounts;
 					QMap<QString, qint64> subtaskSizes;
+					QMap<QString, qint64> subtaskFailedSizes;
+					QMap<QString, qint64> subtaskCopiedSizes;
 					int totalFileCount = 0;
+					int totalSuccessCount = 0;
+					int totalFailedCount = 0;
 					qint64 totalFileSize = 0;
+					qint64 totalFailedFileSize = 0;
+					qint64 totalCopiedFileSize = 0;
 					QSqlQuery countQuery(threadDb);
-					countQuery.prepare("SELECT subtask_id, COUNT(*), SUM(file_size) FROM file_records WHERE task_id = :task_id GROUP BY subtask_id");
+					countQuery.prepare("SELECT subtask_id, COUNT(*), SUM(file_size), "
+				   "SUM(CASE WHEN status = 3 THEN 1 ELSE 0 END), "
+				   "SUM(CASE WHEN status = 4 THEN 1 ELSE 0 END), "
+					   
+					   "SUM(CASE WHEN status = 4 THEN file_size ELSE 0 END), "
+					   
+					   "SUM(COALESCE(bytes_copied, 0)) "
+				   "FROM file_records WHERE task_id = :task_id GROUP BY subtask_id");
 					countQuery.bindValue(":task_id", capturedTaskId);
 					if (countQuery.exec()) {
 						while (countQuery.next()) {
@@ -762,20 +798,37 @@ void TaskListPanel::showFileDetailsLazy(const QString& taskId, const QStringList
 							int cnt = countQuery.value(1).toInt();
 							qint64 sz = countQuery.value(2).toLongLong();
 							subtaskCounts[sid] = cnt;
+							subtaskSuccessCounts[sid] = countQuery.value(3).toInt();
+							subtaskFailedCounts[sid] = countQuery.value(4).toInt();
 							subtaskSizes[sid] = sz;
+							subtaskFailedSizes[sid] = countQuery.value(5).toLongLong();
+							subtaskCopiedSizes[sid] = countQuery.value(6).toLongLong();
 							totalFileCount += cnt;
+							totalSuccessCount += countQuery.value(3).toInt();
+							totalFailedCount += countQuery.value(4).toInt();
 							totalFileSize += sz;
+							totalFailedFileSize += countQuery.value(5).toLongLong();
+						totalCopiedFileSize += countQuery.value(6).toLongLong();
 						}
 					}
 
 					if (numDests == 1 && capturedDestPaths.size() == 1 && capturedDestPaths.first().isEmpty()) {
 						fileCounts.append(totalFileCount);
+						successFileCounts.append(totalSuccessCount);
+						failedFileCounts.append(totalFailedCount);
 						fileSizes.append(totalFileSize);
+						failedFileSizes.append(totalFailedFileSize);
+						copiedFileSizes.append(totalCopiedFileSize);
 					}
 					else {
 						for (int i = 0; i < numDests; ++i) {
-							fileCounts.append(subtaskCounts.value(QString::number(i), 0));
-							fileSizes.append(subtaskSizes.value(QString::number(i), 0));
+							QString subtaskId = QString::number(i);
+							fileCounts.append(subtaskCounts.value(subtaskId, 0));
+							successFileCounts.append(subtaskSuccessCounts.value(subtaskId, 0));
+							failedFileCounts.append(subtaskFailedCounts.value(subtaskId, 0));
+							fileSizes.append(subtaskSizes.value(subtaskId, 0));
+							failedFileSizes.append(subtaskFailedSizes.value(subtaskId, 0));
+							copiedFileSizes.append(subtaskCopiedSizes.value(subtaskId, 0));
 						}
 					}
 
@@ -836,7 +889,7 @@ void TaskListPanel::showFileDetailsLazy(const QString& taskId, const QStringList
 			}
 		}
 
-		QMetaObject::invokeMethod(self, [self, capturedTaskId, fileCounts, fileSizes, checksumAlgorithm, numDests, firstPageData, subTaskTimes]() {
+		QMetaObject::invokeMethod(self, [self, capturedTaskId, fileCounts, successFileCounts, failedFileCounts, fileSizes, failedFileSizes, copiedFileSizes, checksumAlgorithm, numDests, firstPageData, subTaskTimes, lazyGeneration]() {
 			if (!self) return;
 			if (self->m_shuttingDown) return;
 			if (self->m_selectedTaskIds.isEmpty() || self->m_selectedTaskIds.last() != capturedTaskId) return;
@@ -848,7 +901,11 @@ void TaskListPanel::showFileDetailsLazy(const QString& taskId, const QStringList
 				info.name = TaskListPanel::tr("Clone %1").arg(i + 1);
 				info.checksumType = checksumAlgorithm;
 				info.totalFileCount = (i < fileCounts.size()) ? fileCounts[i] : 0;
+				info.successFileCount = (i < successFileCounts.size()) ? successFileCounts[i] : 0;
+				info.failedFileCount = (i < failedFileCounts.size()) ? failedFileCounts[i] : 0;
 				info.totalFileSize = (i < fileSizes.size()) ? fileSizes[i] : 0;
+				info.failedFileSize = (i < failedFileSizes.size()) ? failedFileSizes[i] : 0;
+				info.copiedFileSize = (i < copiedFileSizes.size()) ? copiedFileSizes[i] : 0;
 				if (i < subTaskTimes.size()) {
 					info.startTime = subTaskTimes[i].startTime;
 					info.endTime = subTaskTimes[i].endTime;
@@ -857,7 +914,7 @@ void TaskListPanel::showFileDetailsLazy(const QString& taskId, const QStringList
 				}
 				realInfos.append(info);
 			}
-			self->m_progressView->updateLazyTabCountsWithData(realInfos, firstPageData, checksumAlgorithm);
+			self->m_progressView->updateLazyTabCountsWithData(realInfos, firstPageData, checksumAlgorithm, lazyGeneration);
 			}, Qt::QueuedConnection);
 		});
 }
@@ -1886,8 +1943,11 @@ void TaskListPanel::sortTaskIdsByCreateTime()
 		[&createTimeMap](const QString& a, const QString& b) {
 			QDateTime timeA = createTimeMap.value(a);
 			QDateTime timeB = createTimeMap.value(b);
-			if (!timeA.isValid() || !timeB.isValid()) return false;
-			return timeA > timeB;  
+			
+			
+			if (timeA.isValid() && timeB.isValid() && timeA != timeB) return timeA > timeB;
+			if (timeA.isValid() != timeB.isValid()) return timeA.isValid();
+			return a < b;
 		});
 }
 
@@ -2118,7 +2178,21 @@ void TaskListPanel::onTaskCompleted(const QString& taskId, bool success)
 	}
 
 
-	if (m_batchExecutionActive) {
+	
+	
+	
+	
+	if (!success && m_executionQueue.removeAll(taskId) > 0) {
+		auto curTask = m_taskManager->getCurrentTask();
+		const bool currentRunning = curTask &&
+			(curTask->getStatus() == Task::Status::Running ||
+			 curTask->getStatus() == Task::Status::Scanning);
+		if (!currentRunning && m_batchExecutionActive) {
+			QTimer::singleShot(100, this, &TaskListPanel::processNextQueuedTask);
+		}
+	}
+
+	if (m_batchExecutionActive && taskId == m_batchCurrentTaskId) {
 		if (success) {
 			m_batchCompletedCount++;
 			QTimer::singleShot(100, this, &TaskListPanel::processNextQueuedTask);
@@ -2129,6 +2203,7 @@ void TaskListPanel::onTaskCompleted(const QString& taskId, bool success)
 			
 			m_executionQueue.clear();
 			m_batchExecutionActive = false;
+			m_batchCurrentTaskId.clear();
 			m_taskSnapshots.clear();
 			m_batchCompletedCount = 0;
 			restoreQueuedTasksStatus();
@@ -2141,7 +2216,7 @@ void TaskListPanel::onTaskCompleted(const QString& taskId, bool success)
 		QTreeWidgetItem* currentItem = m_taskTree->currentItem();
 		if (currentItem) {
 			QString currentTaskId = currentItem->data(0, Qt::UserRole).toString();
-			if (currentTaskId == taskId) {
+			if (currentTaskId == taskId && m_selectedTaskIds.contains(taskId)) {
 				auto task = m_taskManager->getTask(taskId);
 				if (task) {
 					m_progressView->setSubTasks(task->getSubTasks(), task->getConfig().parallelCopy);
@@ -2290,7 +2365,7 @@ void TaskListPanel::updateTaskProgressDetails(const QString& taskId)
 		QTreeWidgetItem* currentItem = m_taskTree->currentItem();
 		if (currentItem) {
 			QString currentTaskId = currentItem->data(0, Qt::UserRole).toString();
-			if (currentTaskId == taskId && m_progressView) {
+			if (currentTaskId == taskId && m_progressView && m_selectedTaskIds.contains(taskId)) {
 				m_progressView->setSubTasks(subTasks, task->getConfig().parallelCopy);
 				m_lastDetailUpdateTimer.restart();
 
@@ -2746,6 +2821,9 @@ void TaskListPanel::onItemClicked(QTreeWidgetItem* item, int column)
 						}
 						if (subTaskIdx >= 0) {
 							QList<SubTaskProgress> subTasks = task->getSubTasks();
+							
+							
+							m_progressView->setCurrentTab(subTaskIdx);
 							if (subTaskIdx < subTasks.size()) {
 								const SubTaskProgress& st = subTasks[subTaskIdx];
 								
@@ -2761,9 +2839,15 @@ void TaskListPanel::onItemClicked(QTreeWidgetItem* item, int column)
 									stCopied += fp.bytesCopied;
 									stBytes += fp.size;
 								}
-								if (stTotal == 0) {  
-									stTotal = stSuccess = st.completedFileCount;
-									stCopied = stBytes = st.completedTotalSize;
+								if (stTotal == 0) {
+									
+									
+									const TaskResult persisted = task->getResult();
+									stTotal = persisted.totalFiles;
+									stSuccess = persisted.successFiles;
+									stFailed = persisted.failedFiles;
+									stCopied = persisted.copiedBytes;
+									stBytes = persisted.totalBytes;
 								}
 								m_progressView->setCompletionSummary(
 									stTotal, stSuccess, stFailed,
@@ -2806,7 +2890,19 @@ void TaskListPanel::onItemClicked(QTreeWidgetItem* item, int column)
 		m_lastDisplayedTaskId.clear();
 	}
 
-	m_taskTree->setCurrentItem(item);
+	
+	
+	{
+		const QString clickedTaskId = isParent ? taskId
+			: (item->parent() ? item->parent()->data(0, Qt::UserRole).toString() : QString());
+		if (m_selectedTaskIds.contains(clickedTaskId)) {
+			m_taskTree->setCurrentItem(item);
+		} else if (!taskIdToDisplay.isEmpty()) {
+			if (QTreeWidgetItem* displayedItem = findTaskItem(taskIdToDisplay)) {
+				m_taskTree->setCurrentItem(displayedItem);
+			}
+		}
+	}
 
 	if (!isParent && m_progressView) {
 		if (nodeType != "parent") {
@@ -2833,8 +2929,13 @@ void TaskListPanel::onItemClicked(QTreeWidgetItem* item, int column)
 								stBytes += fp.size;
 							}
 							if (stTotal == 0) {
-								stTotal = stSuccess = st.completedFileCount;
-								stCopied = stBytes = st.completedTotalSize;
+								
+								const TaskResult persisted = task->getResult();
+								stTotal = persisted.totalFiles;
+								stSuccess = persisted.successFiles;
+								stFailed = persisted.failedFiles;
+								stCopied = persisted.copiedBytes;
+								stBytes = persisted.totalBytes;
 							}
 							m_progressView->setCompletionSummary(
 								stTotal, stSuccess, stFailed,
@@ -2936,6 +3037,9 @@ void TaskListPanel::updateButtonStates()
 
 	QString nodeType = item->data(0, Qt::UserRole + 1).toString();
 	bool isParentNode = (nodeType == "parent");
+	if (!isParentNode && item->parent()) {
+		isParentNode = item->parent()->data(0, Qt::UserRole + 1).toString() == "parent";
+	}
 
 	
 	
@@ -3024,7 +3128,9 @@ void TaskListPanel::onStartClicked()
 	}
 	else if (status == Task::Status::Paused) {
 		auto currentTask = m_taskManager->getCurrentTask();
-		bool hasRunning = currentTask && currentTask->getStatus() == Task::Status::Running;
+		bool hasRunning = currentTask &&
+			(currentTask->getStatus() == Task::Status::Running ||
+			 currentTask->getStatus() == Task::Status::Scanning);
 
 		if (hasRunning || !m_executionQueue.isEmpty()) {
 			if (!m_executionQueue.contains(taskId)) {
@@ -3041,7 +3147,9 @@ void TaskListPanel::onStartClicked()
 	}
 	else if (status == Task::Status::Waiting) {
 		m_executionQueue.removeAll(taskId);
-		task->setStatus(task->getPreviousStatus());
+		
+		
+		task->setStatus(queuedTaskRestoreStatus(task.get()));
 		updateTaskItem(taskId);
 		if (m_executionQueue.isEmpty()) {
 			m_batchExecutionActive = false;
@@ -3065,7 +3173,9 @@ void TaskListPanel::onStartClicked()
 		}
 
 		auto currentTask = m_taskManager->getCurrentTask();
-		bool hasRunning = currentTask && currentTask->getStatus() == Task::Status::Running;
+		bool hasRunning = currentTask &&
+			(currentTask->getStatus() == Task::Status::Running ||
+			 currentTask->getStatus() == Task::Status::Scanning);
 
 		if (hasRunning || !m_executionQueue.isEmpty()) {
 			
@@ -3085,6 +3195,7 @@ void TaskListPanel::onStartClicked()
 		}
 		else {
 			
+			m_batchCurrentTaskId = taskId;
 			emit taskStarting(taskId);
 			m_taskManager->startTask(taskId);
 		}
@@ -4234,11 +4345,13 @@ void TaskListPanel::onRemoveClicked()
 		m_taskTree->blockSignals(true);
 		m_taskTree->setCurrentItem(nullptr);
 
+		bool removed = false;
 		if (task->getStatus() == Task::Status::Completed) {
 			if (m_taskRepository && !m_pendingArchiveTaskIds.contains(taskId)) {
 				m_pendingArchiveTaskIds.append(taskId);
 			}
-			if (m_taskManager->removeTask(taskId)) {
+			removed = m_taskManager->removeTask(taskId);
+			if (removed) {
 				startDbRetryTimer();
 			}
 			else {
@@ -4249,18 +4362,17 @@ void TaskListPanel::onRemoveClicked()
 		}
 		else if (task->isArchived()) {
 			
-			if (!m_taskManager->removeTask(taskId)) {
+			removed = m_taskManager->removeTask(taskId);
+			if (!removed) {
 				addLogEntry(tr("Task \"%1\" is currently running and cannot be removed. Please try again later.").arg(task->getName()), LogType::Warning);
-				
-				m_taskTree->blockSignals(false);
-				return;
 			}
 		}
 		else {
 			if (m_taskRepository && !m_pendingSoftDeleteTaskIds.contains(taskId)) {
 				m_pendingSoftDeleteTaskIds.append(taskId);
 			}
-			if (m_taskManager->removeTask(taskId)) {
+			removed = m_taskManager->removeTask(taskId);
+			if (removed) {
 				startDbRetryTimer();
 			}
 			else {
@@ -4270,13 +4382,25 @@ void TaskListPanel::onRemoveClicked()
 			}
 		}
 
+		
 		m_taskTree->blockSignals(false);
+
+		if (!removed) {
+			
+			
+			m_taskTree->setCurrentItem(item);
+			updateButtonStates();
+			return;
+		}
+
 		m_selectedTaskIds.clear();
 
 		if (m_progressView) {
 			m_progressView->clear();
 		}
 		m_lastDisplayedTaskId.clear();
+		
+		emit taskSelected(QString());
 
 		emit taskRemovedByUser(taskName);
 	}
@@ -5058,10 +5182,13 @@ void TaskListPanel::onBatchStart()
 
 	
 	auto currentTask = m_taskManager->getCurrentTask();
-	bool hasCurrentRunning = currentTask && currentTask->getStatus() == Task::Status::Running;
+	bool hasCurrentRunning = currentTask &&
+		(currentTask->getStatus() == Task::Status::Running ||
+		 currentTask->getStatus() == Task::Status::Scanning);
 
 	if (hasCurrentRunning || !m_executionQueue.isEmpty()) {
 		
+		if (hasCurrentRunning) m_batchCurrentTaskId = currentTask->getId();
 		for (const auto& pair : startableTasks) {
 			if (!m_executionQueue.contains(pair.second)) {
 				m_executionQueue.append(pair.second);
@@ -5109,7 +5236,7 @@ void TaskListPanel::onBatchPause()
 		}
 		else if (status == Task::Status::Waiting) {
 			m_executionQueue.removeAll(taskId);
-			task->setStatus(task->getPreviousStatus());
+			task->setStatus(queuedTaskRestoreStatus(task.get()));
 			updateTaskItem(taskId);
 		}
 	}
@@ -5168,7 +5295,7 @@ void TaskListPanel::onBatchStop()
 		m_executionQueue.removeAll(taskId);
 		auto task = m_taskManager->getTask(taskId);
 		if (task) {
-			task->setStatus(task->getPreviousStatus());
+			task->setStatus(queuedTaskRestoreStatus(task.get()));
 		}
 		updateTaskItem(taskId);
 	}
@@ -5331,11 +5458,18 @@ void TaskListPanel::onBatchRemove()
 		sortTaskIdsByCreateTime();
 	}
 	rebuildCurrentPage();
+	
+	
+	updateButtonStates();
 
 	if (m_progressView) {
 		m_progressView->clear();
 	}
 	m_lastDisplayedTaskId.clear();
+	
+	if (m_selectedTaskIds.isEmpty()) {
+		emit taskSelected(QString());
+	}
 
 	
 	if (!archiveTaskIds.isEmpty() || !deleteTaskIds.isEmpty()) {
@@ -5369,13 +5503,11 @@ void TaskListPanel::restoreQueuedTasksStatus()
 	
 	
 	
-	
 	for (const QString& taskId : m_allTaskIds) {
 		auto task = m_taskManager->getTask(taskId);
 		if (!task || task->getStatus() != Task::Status::Waiting) continue;
 
-		Task::Status prevStatus = task->getPreviousStatus();
-		task->setStatus(prevStatus == Task::Status::Failed ? Task::Status::Failed : Task::Status::Pending);
+		task->setStatus(queuedTaskRestoreStatus(task.get()));
 	}
 }
 
@@ -5391,8 +5523,8 @@ void TaskListPanel::processNextQueuedTask()
 	}
 
 	auto currentTask = m_taskManager->getCurrentTask();
-	if (currentTask && currentTask->getStatus() == Task::Status::Running) {
-
+	if (currentTask && (currentTask->getStatus() == Task::Status::Running ||
+		currentTask->getStatus() == Task::Status::Scanning)) {
 		return;
 	}
 
@@ -5409,9 +5541,13 @@ void TaskListPanel::processNextQueuedTask()
 		Task::Status prevStatus = (status == Task::Status::Waiting)
 			? task->getPreviousStatus() : status;
 
+		
+		
+		
 		bool canStart = (status == Task::Status::Waiting ||
 			status == Task::Status::Pending ||
-			status == Task::Status::Failed);
+			status == Task::Status::Failed ||
+			status == Task::Status::Scanning);
 		bool canResume = (status == Task::Status::Paused ||
 			(status == Task::Status::Waiting && prevStatus == Task::Status::Paused));
 
@@ -5467,9 +5603,11 @@ void TaskListPanel::processNextQueuedTask()
 			qWarning() << "processNextQueuedTask: Failed to start task" << nextTaskId << ", continuing to next";
 			continue;  
 		}
+		m_batchCurrentTaskId = nextTaskId;
 		return;
 	}
 
+	m_batchCurrentTaskId.clear();
 	m_batchExecutionActive = false;
 	m_batchCompletedCount = 0;  
 }
@@ -5488,6 +5626,15 @@ void TaskListPanel::setTasksPerPage(int pageSize)
 {
 	if (pageSize > 0 && pageSize != m_tasksPerPage) {
 		m_tasksPerPage = pageSize;
+		
+		
+		const bool hadSelection = !m_selectedTaskIds.isEmpty();
+		m_selectedTaskIds.clear();
+		m_savedTaskQueueTaskIds.clear();
+		m_savedArchiveTaskIds.clear();
+		m_lastDisplayedTaskId.clear();
+		if (m_progressView) m_progressView->clear();
+		if (hadSelection) emit taskSelected(QString());
 
 		rebuildCurrentPage();
 
@@ -5495,6 +5642,7 @@ void TaskListPanel::setTasksPerPage(int pageSize)
 			m_archiveCurrentPage = 0;
 			rebuildArchiveCurrentPage();
 		}
+		updateButtonStates();
 	}
 }
 
@@ -5665,10 +5813,15 @@ void TaskListPanel::refreshArchiveList()
 			QColor archiveSelColor("#3a3a3a");
 			m_archiveTree->blockSignals(true);
 			QTreeWidgetItem* firstSelectedItem = nullptr;
+			
+			
+			
+			QStringList restoredIds;
 			for (int i = 0; i < m_archiveTree->topLevelItemCount(); ++i) {
 				QTreeWidgetItem* item = m_archiveTree->topLevelItem(i);
 				if (m_savedArchiveTaskIds.contains(item->data(0, Qt::UserRole).toString())) {
 					item->setSelected(true);
+					restoredIds.append(item->data(0, Qt::UserRole).toString());
 					int colCount = m_archiveTree->columnCount();
 					for (int col = 0; col < colCount; ++col) {
 						item->setData(col, SelectionColorRole, archiveSelColor);
@@ -5681,7 +5834,11 @@ void TaskListPanel::refreshArchiveList()
 
 			
 			if (isArchiveTabSelected()) {
-				m_selectedTaskIds = m_savedArchiveTaskIds;
+				m_selectedTaskIds = restoredIds;
+				if (restoredIds.size() != 1 && m_progressView) {
+					m_progressView->clear();
+				}
+				updateButtonStates();
 			}
 
 			
@@ -5739,6 +5896,9 @@ void TaskListPanel::onTabChanged(int index)
 	if (index == 1 && m_archiveTree) {
 		QTimer::singleShot(0, this, [this]() { updateTreeColumnWidths(); });
 	}
+
+	
+	const bool leavingWorkspaceSelection = (m_previousTabIndex == 0 && !m_selectedTaskIds.isEmpty());
 
 	
 	if (m_previousTabIndex == 0) {
@@ -5940,6 +6100,17 @@ void TaskListPanel::onTabChanged(int index)
 	}
 
 	updateButtonStates();
+
+	
+	
+	
+	
+	if (index == 0 && m_selectedTaskIds.size() == 1) {
+		emit taskSelected(m_selectedTaskIds.first());
+	}
+	else if (leavingWorkspaceSelection) {
+		emit taskSelected(QString());
+	}
 }
 
 void TaskListPanel::loadArchiveTasks()
@@ -6069,8 +6240,16 @@ void TaskListPanel::updatePaginationWidget()
 void TaskListPanel::goToPage(int page)
 {
 	if (page < 0 || page >= m_totalPages || page == m_currentPage) return;
+	
+	const bool hadSelection = !m_selectedTaskIds.isEmpty();
+	m_selectedTaskIds.clear();
+	m_savedTaskQueueTaskIds.clear();
+	m_lastDisplayedTaskId.clear();
+	if (m_progressView) m_progressView->clear();
+	if (hadSelection) emit taskSelected(QString());
 	m_currentPage = page;
 	rebuildCurrentPage();
+	updateButtonStates();
 }
 
 int TaskListPanel::getPageForTaskIndex(int index) const
@@ -6210,8 +6389,15 @@ void TaskListPanel::goToArchivePage(int page)
 {
 	if (page < 0 || page >= m_archiveTotalPages || page == m_archiveCurrentPage) return;
 
+	const bool hadSelection = !m_selectedTaskIds.isEmpty();
+	m_selectedTaskIds.clear();
+	m_savedArchiveTaskIds.clear();
+	m_lastDisplayedTaskId.clear();
+	if (m_progressView) m_progressView->clear();
+	if (hadSelection) emit taskSelected(QString());
 	m_archiveCurrentPage = page;
 	rebuildArchiveCurrentPage();
+	updateButtonStates();
 }
 
 void TaskListPanel::rebuildArchiveCurrentPage()
@@ -6564,7 +6750,7 @@ void TaskListPanel::onArchivePermanentDelete()
 
 	
 	auto* thread = new QThread();
-	auto* worker = new HardDeleteWorker(taskIds, dbPaths, m_taskManager);
+	auto* worker = new HardDeleteWorker(taskIds, dbPaths);
 	worker->moveToThread(thread);
 
 	
@@ -6577,6 +6763,13 @@ void TaskListPanel::onArchivePermanentDelete()
 	emit infoMessageRequested(tr("Database background processing in progress"), true);
 
 	connect(thread, &QThread::started, worker, &HardDeleteWorker::doWork);
+	QPointer<TaskManager> taskManager = m_taskManager;
+	connect(worker, &HardDeleteWorker::pendingDbSaveRetryRequested, this,
+		[taskManager]() {
+			if (taskManager && taskManager->hasPendingDbSaves()) {
+				taskManager->retryPendingDbSaves();
+			}
+		}, Qt::QueuedConnection);
 
 	connect(dlgCancelBtn, &QPushButton::clicked, this,
 		[this, dlgCancelBtn, worker]() {
@@ -6593,31 +6786,40 @@ void TaskListPanel::onArchivePermanentDelete()
 	auto cleanupHardDelete = [this, peakValue, scanWeight, deleteStepsTotal, startTime, thread, worker, dlg, cleanupCalled]() {
 		if (cleanupCalled->exchange(true)) return;
 
+		thread->quit();
+		if (!thread->wait(1000)) {
+			qCritical() << "HardDelete: Thread did not finish in 1s; deferring cleanup until it exits";
+			
+			
+			m_hardDeleteCancelling = true;
+			m_hardDeleteAnim = nullptr;
+			m_hardDeleteDlg = nullptr;
+			QObject::disconnect(worker, nullptr, this, nullptr);
+			dlg->close();
+			connect(thread, &QThread::finished, this,
+				[this, thread, worker, dlg]() {
+					delete worker;
+					delete thread;
+					dlg->deleteLater();
+					m_hardDeleteThread = nullptr;
+					m_hardDeleteWorker = nullptr;
+					m_hardDeleteCancelling = false;
+					m_hardDeleteAnim = nullptr;
+					m_hardDeleteDlg = nullptr;
+					--m_bgDeleteCount;
+					updateBackgroundIndicator();
+					deferClearHardDeleteCleanup();
+				}, Qt::QueuedConnection);
+			return;
+		}
+
 		m_hardDeleteThread = nullptr;
 		m_hardDeleteWorker = nullptr;
 		m_hardDeleteCancelling = false;
 		m_hardDeleteAnim = nullptr;
 		m_hardDeleteDlg = nullptr;
-
-		thread->quit();
-		if (!thread->wait(1000)) {
-			qCritical() << "HardDelete: Thread did not finish in 1s, leaking to avoid crash";
-			
-			
-			
-			dlg->close();
-			
-			
-			connect(thread, &QThread::finished, thread, &QObject::deleteLater);
-			connect(thread, &QThread::finished, worker, &QObject::deleteLater);
-			connect(thread, &QThread::finished, dlg, &QObject::deleteLater);
-			--m_bgDeleteCount;
-			updateBackgroundIndicator();
-			deferClearHardDeleteCleanup();
-			return;
-		}
-		delete thread;
 		delete worker;
+		delete thread;
 		dlg->close();
 		dlg->deleteLater();
 
@@ -6638,8 +6840,8 @@ void TaskListPanel::onArchivePermanentDelete()
 
 	
 	connect(worker, &HardDeleteWorker::scanProgress, this,
-		[dlgLabel, smoothSetValue, scanWeight, this](int currentStep, int totalScanSteps) {
-			if (m_hardDeleteCancelling) return;
+		[dlgLabel, smoothSetValue, scanWeight, this, cleanupCalled](int currentStep, int totalScanSteps) {
+			if (cleanupCalled->load() || m_hardDeleteCancelling) return;
 			int sw = *scanWeight;
 			int value = (totalScanSteps > 0) ? (int)((double)currentStep * sw / totalScanSteps) : 0;
 			smoothSetValue(qBound(0, value, sw));
@@ -6648,8 +6850,8 @@ void TaskListPanel::onArchivePermanentDelete()
 
 	
 	connect(worker, &HardDeleteWorker::scanFinished, this,
-		[smoothSetValue, scanWeight, deleteStepsTotal, this](int scanSteps, int deleteSteps) {
-			if (m_hardDeleteCancelling) return;
+		[smoothSetValue, scanWeight, deleteStepsTotal, this, cleanupCalled](int scanSteps, int deleteSteps) {
+			if (cleanupCalled->load() || m_hardDeleteCancelling) return;
 			
 			int proportional = (scanSteps + qMax(deleteSteps, 1) > 0)
 				? (int)((double)scanSteps * 100 / (scanSteps + qMax(deleteSteps, 1))) : 0;
@@ -6660,10 +6862,10 @@ void TaskListPanel::onArchivePermanentDelete()
 
 	
 	connect(worker, &HardDeleteWorker::progress, this,
-		[this, dlgLabel, dlgBar, dlgCancelBtn, smoothSetValue, scanWeight, startTime](
+		[this, dlgLabel, dlgBar, dlgCancelBtn, smoothSetValue, scanWeight, startTime, cleanupCalled](
 			int taskNo, int totalTasks, int deletedFiles, int totalFiles,
 			int deleteStep, int totalDeleteSteps) {
-				if (m_hardDeleteCancelling) return; 
+				if (cleanupCalled->load() || m_hardDeleteCancelling) return; 
 				if (!startTime->isValid()) startTime->start();
 
 				int sw = *scanWeight;
@@ -6685,7 +6887,8 @@ void TaskListPanel::onArchivePermanentDelete()
 		});
 
 	connect(worker, &HardDeleteWorker::deletionCompleted, this,
-		[dlgCancelBtn]() {
+		[this, dlgCancelBtn, cleanupCalled]() {
+			if (cleanupCalled->load() || m_hardDeleteCancelling) return;
 			dlgCancelBtn->setEnabled(false);
 			
 			
@@ -6695,8 +6898,8 @@ void TaskListPanel::onArchivePermanentDelete()
 
 	
 	connect(worker, &HardDeleteWorker::finished, this,
-		[this, dlgLabel, dlgBar, smoothSetValue](int deletedCount) {
-			if (m_hardDeleteCancelling) return;
+		[this, dlgLabel, dlgBar, smoothSetValue, cleanupCalled](int deletedCount) {
+			if (cleanupCalled->load() || m_hardDeleteCancelling) return;
 			smoothSetValue(950);
 			dlgLabel->setText(QCoreApplication::translate("TaskListPanel", "Optimizing database..."));
 			dlgBar->setFormat("%p%");
@@ -6705,14 +6908,15 @@ void TaskListPanel::onArchivePermanentDelete()
 
 	
 	connect(worker, &HardDeleteWorker::vacuumProgress, this,
-		[smoothSetValue, this](int done, int total) {
-			if (m_hardDeleteCancelling) return;
+		[smoothSetValue, this, cleanupCalled](int done, int total) {
+			if (cleanupCalled->load() || m_hardDeleteCancelling) return;
 			if (total > 0) smoothSetValue(950 + (int)((double)done * 49 / total));
 		});
 
 	
 	connect(worker, &HardDeleteWorker::vacuumFinished, this,
-		[this, dlg, dlgLabel, dlgBar, dlgLabel2, dlgCancelBtn, dlgBtn, anim, cleanupHardDelete, worker, taskIds]() {
+		[this, dlg, dlgLabel, dlgBar, dlgLabel2, dlgCancelBtn, dlgBtn, anim, cleanupHardDelete, worker, taskIds, cleanupCalled]() {
+			if (cleanupCalled->load()) return;
 			ShardManager::instance().refreshAllShardFileSizes();
 
 			
@@ -6778,7 +6982,8 @@ void TaskListPanel::onArchivePermanentDelete()
 
 	
 	connect(worker, &HardDeleteWorker::cancelled, this,
-		[this, worker, dlg, dlgLabel, dlgBar, dlgLabel2, dlgCancelBtn, dlgBtn, anim, cleanupHardDelete, taskIds]() {
+		[this, worker, dlg, dlgLabel, dlgBar, dlgLabel2, dlgCancelBtn, dlgBtn, anim, cleanupHardDelete, taskIds, cleanupCalled]() {
+			if (cleanupCalled->load()) return;
 			int delCnt = worker->deletedCount();
 			int presCnt = worker->preservedCount();
 
@@ -7124,16 +7329,29 @@ void TaskListPanel::onRenameTask()
 	);
 
 	if (ok && !newName.isEmpty() && newName != task->getName()) {
+		
+		
+		if (m_taskRepository && !m_taskRepository->updateTaskName(taskId, newName)) {
+			const TaskRecord persisted = m_taskRepository->getTaskById(taskId);
+			if (persisted.id == taskId) {
+				addLogEntry(tr("Failed to rename task \"%1\": the database could not be updated. The name was not changed.")
+								.arg(task->getName()),
+					LogType::Error);
+				return;
+			}
+		}
 		task->setName(newName);
+
+		
+		if (m_selectedTaskIds.contains(taskId)) {
+			emit taskSelected(taskId);
+		}
+		emit databaseChanged();
 
 		
 		QTreeWidgetItem* item = findTaskItem(taskId);
 		if (item) {
 			item->setText(ColTaskName, newName);
-		}
-
-		if (m_taskRepository) {
-			m_taskRepository->updateTaskName(taskId, newName);
 		}
 	}
 }
@@ -7148,11 +7366,17 @@ void TaskListPanel::onToggleNotification()
 	if (!task) return;
 
 	TaskConfig config = task->getConfig();
-	config.enableNotification = !config.enableNotification;
+	const bool previousNotification = config.enableNotification;
+	config.enableNotification = !previousNotification;
 	task->setConfig(config);
 
-	if (m_taskRepository) {
-		m_taskRepository->updateTaskNotification(taskId, config.enableNotification);
+	if (m_taskRepository &&
+		!m_taskRepository->updateTaskNotification(taskId, config.enableNotification)) {
+		config.enableNotification = previousNotification;
+		task->setConfig(config);
+		action->setChecked(previousNotification);
+		addLogEntry(tr("Failed to update notification setting for task \"%1\"").arg(task->getName()),
+			LogType::Error);
 	}
 }
 
@@ -7320,6 +7544,9 @@ void TaskListPanel::onArchiveTasks(const QStringList& taskIds)
 			}
 			m_taskTree->blockSignals(false);
 			setBatchLoading(false);
+			
+			
+			m_selectedTaskIds.clear();
 
 			
 			if (m_archiveLoaded) {
@@ -7337,6 +7564,7 @@ void TaskListPanel::onArchiveTasks(const QStringList& taskIds)
 				m_progressView->clear();
 			}
 			m_lastDisplayedTaskId.clear();
+			emit taskSelected(QString());
 			updateButtonStates();
 			emit databaseChanged();
 		});
@@ -7613,9 +7841,8 @@ void HardDeleteWorker::doWork()
 
 			
 			
-			if (m_taskManager && m_taskManager->hasPendingDbSaves()) {
-				m_taskManager->retryPendingDbSaves();
-			}
+			
+			emit pendingDbSaveRetryRequested();
 		}
 
 		if (isCancelled()) break;
@@ -7694,9 +7921,8 @@ void HardDeleteWorker::doWork()
 
 	
 	
-	if (m_taskManager && m_taskManager->hasPendingDbSaves()) {
-		m_taskManager->retryPendingDbSaves();
-	}
+	
+	emit pendingDbSaveRetryRequested();
 
 	if (isCancelled()) {
 		

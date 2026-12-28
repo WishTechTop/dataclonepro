@@ -172,6 +172,16 @@ DbManagementDialog::DbManagementDialog(QWidget* parent)
             this, &DbManagementDialog::onShardDeleteFinished);
 }
 
+DbManagementDialog::~DbManagementDialog()
+{
+    shutdown();
+    
+    
+    if (m_compactFuture.isValid()) {
+        m_compactFuture.waitForFinished();
+    }
+}
+
 void DbManagementDialog::setBackgroundDeleteChecker(std::function<bool()> checker)
 {
     m_bgDeleteChecker = checker;
@@ -180,6 +190,12 @@ void DbManagementDialog::setBackgroundDeleteChecker(std::function<bool()> checke
 void DbManagementDialog::shutdown()
 {
     m_shuttingDown.store(true, std::memory_order_release);
+    if (m_compacting.load(std::memory_order_acquire)) {
+        if (m_compactCancelRequested) {
+            m_compactCancelRequested->store(true, std::memory_order_release);
+        }
+        interruptCompaction();
+    }
     if (m_bgCheckTimer) {
         m_bgCheckTimer->stop();
     }
@@ -357,27 +373,16 @@ void DbManagementDialog::setupUI()
 
     QPushButton* closeBtn = new QPushButton(tr("Close"), this);
     closeBtn->setFixedWidth(100);
-    connect(closeBtn, &QPushButton::clicked, this, &QDialog::accept);
+    
+    
+    connect(closeBtn, &QPushButton::clicked, this, &QWidget::close);
     buttonLayout->addWidget(closeBtn);
 
     mainLayout->addLayout(buttonLayout);
 
     
     connect(m_shardTable, &QTableWidget::itemSelectionChanged, this, [this]() {
-        
-        if (m_bgDeleteWarningLabel->isVisible()) {
-            m_deleteBtn->setEnabled(false);
-            return;
-        }
-        int row = m_shardTable->currentRow();
-        if (row < 0) {
-            m_deleteBtn->setEnabled(false);
-            updateCompactBtnForSelection();
-            return;
-        }
-        int dataIdx = m_currentPage * PAGE_SIZE + row;
-        bool canDelete = (dataIdx < m_allRows.size() && !m_allRows[dataIdx].isActive);
-        m_deleteBtn->setEnabled(canDelete);
+        updateDeleteBtnForSelection();
         updateCompactBtnForSelection();
     });
 
@@ -413,11 +418,11 @@ void DbManagementDialog::closeEvent(QCloseEvent* event)
         return;
     }
 
-    if (m_compacting.load()) {
+    if (m_compacting.load(std::memory_order_acquire)) {
         
-        
-        
-        m_compacting.store(false);
+        if (m_compactCancelRequested) {
+            m_compactCancelRequested->store(true, std::memory_order_release);
+        }
         interruptCompaction();  
     }
 
@@ -485,8 +490,21 @@ void DbManagementDialog::refreshShardListAsync()
             if (fi.fileName().compare("dataclonepro_base.db", Qt::CaseInsensitive) == 0) continue;
 
             ShardTaskStats stats = safeThis->queryShardTaskStats(shard.filePath);
-            allWorkspaceIds.unite(stats.workspaceTaskIds);
-            allArchivedIds.unite(stats.archivedTaskIds);
+            
+            
+            for (const QString& id : stats.workspaceTaskIds) {
+                if (!allWorkspaceIds.contains(id)) {
+                    allWorkspaceIds.insert(id);
+                    ++stats.nonArchivedCount;
+                }
+            }
+            for (const QString& id : stats.archivedTaskIds) {
+                if (!allArchivedIds.contains(id)) {
+                    allArchivedIds.insert(id);
+                    ++stats.archivedCount;
+                }
+            }
+            stats.totalCount = stats.nonArchivedCount + stats.archivedCount;
 
             ShardRow row;
             row.filePath = shard.filePath;
@@ -500,6 +518,7 @@ void DbManagementDialog::refreshShardListAsync()
             row.archivedCount = stats.archivedCount;
             row.nonArchivedCount = stats.nonArchivedCount;
             row.totalCount = stats.totalCount;
+            row.queryFailed = stats.queryFailed;
             if (!stats.earliestDate.isEmpty() && !stats.latestDate.isEmpty()) {
                 row.timeSpan = (stats.earliestDate == stats.latestDate)
                     ? stats.earliestDate
@@ -515,13 +534,17 @@ void DbManagementDialog::refreshShardListAsync()
         for (const auto& row : rows) {
             if (!row.isActive) ++deletableCount;
         }
+        int failedShardCount = 0;
+        for (const auto& row : rows) {
+            if (row.queryFailed) ++failedShardCount;
+        }
         int totalActive = allWorkspaceIds.size();
         int totalArchived = allArchivedIds.size();
         int totalTasks = totalActive + totalArchived;
 
         
         QMetaObject::invokeMethod(safeThis.data(), [safeThis, rows, totalSize, deletableCount,
-                                                     totalActive, totalArchived, totalTasks]() {
+                                                     totalActive, totalArchived, totalTasks, failedShardCount]() {
             if (!safeThis || safeThis->m_shuttingDown.load(std::memory_order_acquire)) {
                 if (safeThis) safeThis->m_refreshing.store(false, std::memory_order_release);
                 return;
@@ -540,9 +563,13 @@ void DbManagementDialog::refreshShardListAsync()
                     .arg(safeThis->formatFileSize(totalSize))
                     .arg(safeThis->m_allRows.size())
                     .arg(deletableCount));
-            safeThis->m_taskSummaryLabel->setText(
-                DbManagementDialog::tr("Workspace Tasks: %1  |  Archive Tasks: %2  |  Total Tasks: %3")
-                    .arg(totalActive).arg(totalArchived).arg(totalTasks));
+            QString taskSummary = DbManagementDialog::tr("Workspace Tasks: %1  |  Archive Tasks: %2  |  Total Tasks: %3")
+                    .arg(totalActive).arg(totalArchived).arg(totalTasks);
+            if (failedShardCount > 0) {
+                taskSummary += DbManagementDialog::tr("  |  Query failed: %1 shard(s), counts incomplete")
+                    .arg(failedShardCount);
+            }
+            safeThis->m_taskSummaryLabel->setText(taskSummary);
 
             safeThis->m_totalPages = qMax(1, (safeThis->m_allRows.size() + PAGE_SIZE - 1) / PAGE_SIZE);
             if (safeThis->m_currentPage >= safeThis->m_totalPages) {
@@ -559,17 +586,11 @@ void DbManagementDialog::refreshShardListAsync()
             safeThis->m_bgDeleteWarningLabel->setVisible(bgBusy);
             if (bgBusy) {
                 safeThis->m_deleteBtn->setEnabled(false);
+                safeThis->m_compactBtn->setEnabled(false);
                 if (!safeThis->m_bgCheckTimer->isActive()) safeThis->m_bgCheckTimer->start();
             } else {
                 safeThis->m_bgCheckTimer->stop();
-                int row = safeThis->m_shardTable->currentRow();
-                if (row >= 0) {
-                    int dataIdx = safeThis->m_currentPage * PAGE_SIZE + row;
-                    safeThis->m_deleteBtn->setEnabled(dataIdx < safeThis->m_allRows.size()
-                                                      && !safeThis->m_allRows[dataIdx].isActive);
-                } else {
-                    safeThis->m_deleteBtn->setEnabled(false);
-                }
+                safeThis->updateDeleteBtnForSelection();
                 safeThis->updateCompactBtnForSelection();
             }
 
@@ -629,16 +650,20 @@ void DbManagementDialog::refreshTableView()
         dateItem->setTextAlignment(Qt::AlignCenter);
         m_shardTable->setItem(i, 2, dateItem);
 
-        auto* activeItem = new QTableWidgetItem(QString::number(row.nonArchivedCount));
+        const QString countError = tr("Task count query failed; counts and totals are incomplete.");
+        auto* activeItem = new QTableWidgetItem(row.queryFailed ? tr("N/A") : QString::number(row.nonArchivedCount));
         activeItem->setTextAlignment(Qt::AlignCenter);
+        if (row.queryFailed) activeItem->setToolTip(countError);
         m_shardTable->setItem(i, 3, activeItem);
 
-        auto* archivedItem = new QTableWidgetItem(QString::number(row.archivedCount));
+        auto* archivedItem = new QTableWidgetItem(row.queryFailed ? tr("N/A") : QString::number(row.archivedCount));
         archivedItem->setTextAlignment(Qt::AlignCenter);
+        if (row.queryFailed) archivedItem->setToolTip(countError);
         m_shardTable->setItem(i, 4, archivedItem);
 
-        auto* totalItem = new QTableWidgetItem(QString::number(row.totalCount));
+        auto* totalItem = new QTableWidgetItem(row.queryFailed ? tr("N/A") : QString::number(row.totalCount));
         totalItem->setTextAlignment(Qt::AlignCenter);
+        if (row.queryFailed) totalItem->setToolTip(countError);
         m_shardTable->setItem(i, 5, totalItem);
 
         auto* spanItem = new QTableWidgetItem(row.timeSpan);
@@ -660,9 +685,31 @@ void DbManagementDialog::refreshTableView()
     updateCompactBtnForSelection();
 }
 
+void DbManagementDialog::updateDeleteBtnForSelection()
+{
+    if (!m_deleteBtn) return;
+    if (m_verifying || m_deleting
+        || m_compacting.load(std::memory_order_acquire)
+        || m_shuttingDown.load(std::memory_order_acquire)
+        || (m_bgDeleteWarningLabel && m_bgDeleteWarningLabel->isVisible())) {
+        m_deleteBtn->setEnabled(false);
+        return;
+    }
+
+    const int row = (m_shardTable && !m_shardTable->selectedItems().isEmpty())
+        ? m_shardTable->currentRow() : -1;
+    const int dataIdx = m_currentPage * PAGE_SIZE + row;
+    m_deleteBtn->setEnabled(row >= 0 && dataIdx < m_allRows.size()
+                            && !m_allRows[dataIdx].isActive);
+}
+
 void DbManagementDialog::updateCompactBtnForSelection()
 {
     if (!m_compactBtn) return;
+    if (m_verifying) {
+        m_compactBtn->setEnabled(false);
+        return;
+    }
     
     if (m_compacting.load(std::memory_order_acquire) || m_deleting ||
         m_shuttingDown.load(std::memory_order_acquire)) {
@@ -670,6 +717,7 @@ void DbManagementDialog::updateCompactBtnForSelection()
     }
     
     if (m_bgDeleteWarningLabel && m_bgDeleteWarningLabel->isVisible()) {
+        m_compactBtn->setEnabled(false);
         return;
     }
 
@@ -704,6 +752,7 @@ DbManagementDialog::ShardTaskStats DbManagementDialog::queryShardTaskStats(const
         QSqlDatabase tempDb = ShardManager::instance().createTemporaryConnection(filePath, "dbmgmt");
         if (!tempDb.isValid() || !tempDb.isOpen()) {
             qWarning() << "DbManagementDialog: Failed to create temporary connection for shard:" << filePath;
+            stats.queryFailed = true;
             return stats;
         }
         tempConnName = tempDb.connectionName();
@@ -715,34 +764,42 @@ DbManagementDialog::ShardTaskStats DbManagementDialog::queryShardTaskStats(const
             qWarning() << "DbManagementDialog: Invalid temporary connection for shard:" << filePath
                        << "connName:" << tempConnName;
             ShardManager::instance().releaseTemporaryConnection(tempConnName);
+            stats.queryFailed = true;
             return stats;
         }
 
         QSqlQuery q(db);
-
-        if (q.exec("SELECT COUNT(*) FROM tasks WHERE is_deleted = 0 AND is_archived = 1") && q.next()) {
-            stats.archivedCount = q.value(0).toInt();
-        }
-
-        if (q.exec("SELECT COUNT(*) FROM tasks WHERE is_deleted = 0 AND is_archived = 0") && q.next()) {
-            stats.nonArchivedCount = q.value(0).toInt();
-        }
-
-        stats.totalCount = stats.archivedCount + stats.nonArchivedCount;
 
         
         if (q.exec("SELECT id FROM tasks WHERE is_deleted = 0 AND is_archived = 0")) {
             while (q.next()) {
                 stats.workspaceTaskIds.insert(q.value(0).toString());
             }
+        } else {
+            stats.queryFailed = true;
+            qWarning() << "DbManagementDialog: Failed to query workspace task IDs:" << filePath
+                       << q.lastError().text();
         }
         if (q.exec("SELECT id FROM tasks WHERE is_deleted = 0 AND is_archived = 1")) {
             while (q.next()) {
                 stats.archivedTaskIds.insert(q.value(0).toString());
             }
+        } else {
+            stats.queryFailed = true;
+            qWarning() << "DbManagementDialog: Failed to query archived task IDs:" << filePath
+                       << q.lastError().text();
         }
 
-        if (q.exec("SELECT MIN(date(created_at)), MAX(date(created_at)) FROM tasks WHERE is_deleted = 0") && q.next()) {
+        
+        
+        
+        
+        if (q.exec(
+                "SELECT MIN(CASE WHEN length(created_at) >= 20 AND substr(created_at, 11, 1) = 'T' AND (substr(created_at, -1, 1) = 'Z' OR (length(created_at) >= 25 AND substr(created_at, -6, 1) IN ('+', '-'))) "
+                "            THEN date(created_at, 'localtime') ELSE date(created_at) END), "
+                "       MAX(CASE WHEN length(created_at) >= 20 AND substr(created_at, 11, 1) = 'T' AND (substr(created_at, -1, 1) = 'Z' OR (length(created_at) >= 25 AND substr(created_at, -6, 1) IN ('+', '-'))) "
+                "            THEN date(created_at, 'localtime') ELSE date(created_at) END) "
+                "FROM tasks WHERE is_deleted = 0") && q.next()) {
             stats.earliestDate = q.value(0).toString();
             stats.latestDate = q.value(1).toString();
         }
@@ -759,7 +816,14 @@ DbManagementDialog::ShardTaskStats DbManagementDialog::queryShardTaskStats(const
 void DbManagementDialog::onCompactDatabase()
 {
     if (!m_compactBtn || !m_compactBtn->isEnabled()) return;
-    if (m_compacting.load()) return;
+    auto backgroundDeleteRunning = [this]() {
+        return (m_bgDeleteChecker && m_bgDeleteChecker())
+            || (m_bgDeleteWarningLabel && m_bgDeleteWarningLabel->isVisible());
+    };
+    if (m_verifying || m_compacting.load(std::memory_order_acquire) || m_deleting || backgroundDeleteRunning()) {
+        m_compactBtn->setEnabled(false);
+        return;
+    }
 
     
     {
@@ -774,6 +838,12 @@ void DbManagementDialog::onCompactDatabase()
         noBtn->setFixedWidth(120);
         msgBox.exec();
         if (msgBox.clickedButton() != yesBtn) return;
+    }
+
+    
+    if (m_verifying || m_compacting.load(std::memory_order_acquire) || m_deleting || backgroundDeleteRunning()) {
+        m_compactBtn->setEnabled(false);
+        return;
     }
 
     auto& sm = ShardManager::instance();
@@ -794,7 +864,10 @@ void DbManagementDialog::onCompactDatabase()
     }
 
     
-    m_compacting.store(true);
+    const quint64 generation = ++m_compactGeneration;
+    auto cancelRequested = std::make_shared<std::atomic<bool>>(false);
+    m_compactCancelRequested = cancelRequested;
+    m_compacting.store(true, std::memory_order_release);
     m_compactBtn->setEnabled(false);
     m_compactBtn->setText(tr("Compacting..."));
     m_deleteBtn->setEnabled(false);
@@ -806,7 +879,7 @@ void DbManagementDialog::onCompactDatabase()
 
     QPointer<DbManagementDialog> safeThis(this);
 
-    (void)QtConcurrent::run([safeThis, inactivePaths]() {
+    m_compactFuture = QtConcurrent::run([safeThis, inactivePaths, cancelRequested, generation]() {
         ShardManager::ThreadDbScope dbScope;
         int compacted = 0;
         int failed = 0;
@@ -842,7 +915,7 @@ void DbManagementDialog::onCompactDatabase()
         cumulativePermille[totalShards] = 1000;
 
         for (int i = 0; i < totalShards; ++i) {
-            if (!safeThis || safeThis->m_shuttingDown.load() || !safeThis->m_compacting.load()) break;
+            if (cancelRequested->load(std::memory_order_acquire)) break;
 
             const QString& filePath = inactivePaths[i];
             QString normalizedPath = ShardManager::normalizePath(filePath);
@@ -866,6 +939,15 @@ void DbManagementDialog::onCompactDatabase()
 
             
             QThread::msleep(100);
+            if (cancelRequested->load(std::memory_order_acquire)) {
+                
+                
+                
+                QMetaObject::invokeMethod(QCoreApplication::instance(), [normalizedPath]() {
+                    ShardManager::instance().reopenShardConnection(normalizedPath);
+                }, Qt::QueuedConnection);
+                break;
+            }
 
             
             
@@ -993,15 +1075,13 @@ void DbManagementDialog::onCompactDatabase()
             }
 
             
-            if (safeThis) {
-                
-                
-                QMetaObject::invokeMethod(safeThis, [safeThis, normalizedPath]() {
-                    if (!safeThis) return;
-                    auto& sm = ShardManager::instance();
-                    sm.reopenShardConnection(normalizedPath);
-                }, Qt::QueuedConnection);
-            }
+            
+            
+            
+            
+            QMetaObject::invokeMethod(QCoreApplication::instance(), [normalizedPath]() {
+                ShardManager::instance().reopenShardConnection(normalizedPath);
+            }, Qt::QueuedConnection);
 
             
             if (safeThis) {
@@ -1022,10 +1102,12 @@ void DbManagementDialog::onCompactDatabase()
 
         
         if (safeThis) {
-            QMetaObject::invokeMethod(safeThis, [safeThis, compacted, failed, skipped]() {
-                if (!safeThis) return;
+            QMetaObject::invokeMethod(safeThis, [safeThis, compacted, failed, skipped,
+                                                  generation, cancelRequested]() {
+                if (!safeThis || safeThis->m_compactGeneration != generation) return;
 
-                safeThis->m_compacting.store(false);
+                safeThis->m_compacting.store(false, std::memory_order_release);
+                safeThis->m_compactCancelRequested.reset();
                 safeThis->m_compactBtn->setText(DbManagementDialog::tr("Compact db"));
                 
                 safeThis->updateCompactBtnForSelection();
@@ -1036,7 +1118,8 @@ void DbManagementDialog::onCompactDatabase()
                 ShardManager::instance().refreshAllShardFileSizes();
 
                 
-                if (safeThis->m_shuttingDown.load(std::memory_order_acquire)) return;
+                if (safeThis->m_shuttingDown.load(std::memory_order_acquire)
+                    || cancelRequested->load(std::memory_order_acquire)) return;
 
                 
                 
@@ -1064,6 +1147,7 @@ void DbManagementDialog::onCompactDatabase()
 
 void DbManagementDialog::onDeleteShard()
 {
+	if (m_shardTable->selectedItems().isEmpty()) return;
 	int row = m_shardTable->currentRow();
 	if (row < 0) return;
 
@@ -1078,6 +1162,9 @@ void DbManagementDialog::onDeleteShard()
 
 	onDeleteShardImpl(filePath, fileName);
 }
+
+
+static QString lockoutMessage();
 
 void DbManagementDialog::onDeleteShardImpl(const QString& filePath, const QString& fileName)
 {
@@ -1099,7 +1186,7 @@ void DbManagementDialog::onDeleteShardImpl(const QString& filePath, const QStrin
 	while (true) {
 		if (isLockedOut()) {
 			QMessageBox::critical(this, tr("Access Denied"),
-				tr("Too many failed password attempts today. Database management is locked until tomorrow."));
+				lockoutMessage());
 			close();
 			return;
 		}
@@ -1171,7 +1258,7 @@ void DbManagementDialog::onDeleteShardImpl(const QString& filePath, const QStrin
 		remaining = remainingAttempts();
 		if (remaining <= 0) {
 			QMessageBox::critical(this, tr("Access Denied"),
-				tr("Too many failed password attempts today. Database management is locked until tomorrow."));
+				lockoutMessage());
 			close();
 			return;
 		}
@@ -1195,9 +1282,18 @@ void DbManagementDialog::onDeleteShardImpl(const QString& filePath, const QStrin
 void DbManagementDialog::onShardDeleteFinished(bool success, const QString& filePath, const QString& errorMsg)
 {
     if (m_shuttingDown.load(std::memory_order_acquire)) return;
+    
+    if (!m_deleting || m_pendingDeleteInfo.filePath.isEmpty()
+        || ShardManager::normalizePath(m_pendingDeleteInfo.filePath)
+            != ShardManager::normalizePath(filePath)) {
+        return;
+    }
 
     m_deleting = false;
-    m_deleteBtn->setEnabled(true);
+    if (success) {
+        m_shardTable->clearSelection();
+    }
+    updateDeleteBtnForSelection();
     
     updateCompactBtnForSelection();
     m_shardTable->setEnabled(true);
@@ -1207,7 +1303,6 @@ void DbManagementDialog::onShardDeleteFinished(bool success, const QString& file
 
     if (success) {
         refreshShardList();
-        m_shardTable->clearSelection();
         emit shardDeleted();
     } else {
         QString fileName = m_pendingDeleteInfo.fileName.isEmpty()
@@ -1229,6 +1324,8 @@ void DbManagementDialog::verifyMacPasswordAsync(const QString& filePath, const Q
 {
 	m_verifying = true;
 	m_deleteBtn->setEnabled(false);
+	m_compactBtn->setEnabled(false);
+	m_shardTable->setEnabled(false);
 
 	QString currentUser = qEnvironmentVariable("USER");
 	QPointer<DbManagementDialog> self = this;
@@ -1240,13 +1337,20 @@ void DbManagementDialog::verifyMacPasswordAsync(const QString& filePath, const Q
 		} else {
 			proc.start("dscl", QStringList() << "/Local/Default" << "-authonly" << currentUser << password);
 		}
-		proc.waitForFinished(5000);
-		return proc.exitCode() == 0;
+		if (!proc.waitForFinished(5000)) {
+			qWarning() << "DbManagementDialog: dscl authentication timed out";
+			proc.kill();
+			proc.waitForFinished(500);
+			return false;
+		}
+		return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
 	}).then(this, [self, filePath, fileName](bool success) {
 		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
 
 		self->m_verifying = false;
-		self->m_deleteBtn->setEnabled(true);
+		self->updateDeleteBtnForSelection();
+		self->m_shardTable->setEnabled(true);
+		self->updateCompactBtnForSelection();
 
 		if (success) {
 			self->m_pendingDeleteInfo.filePath = filePath;
@@ -1263,8 +1367,7 @@ void DbManagementDialog::verifyMacPasswordAsync(const QString& filePath, const Q
 			self->recordFailedAttempt();
 			int remaining = self->remainingAttempts();
 			if (remaining <= 0) {
-				QMessageBox::critical(self, DbManagementDialog::tr("Access Denied"),
-					DbManagementDialog::tr("Too many failed password attempts today. Database management is locked until tomorrow."));
+				QMessageBox::critical(self, DbManagementDialog::tr("Access Denied"), lockoutMessage());
 				self->close();
 				return;
 			}
@@ -1295,17 +1398,33 @@ QString DbManagementDialog::formatFileSize(qint64 bytes) const
 
 static const int MAX_DAILY_ATTEMPTS = 5;
 
+
+
+static bool g_authCounterUnavailable = false;
+
+static QString lockoutMessage()
+{
+    return g_authCounterUnavailable
+        ? DbManagementDialog::tr("The password attempt counter cannot be recorded or read because the database is unavailable. Database management is locked. Please restart the application or check the database.")
+        : DbManagementDialog::tr("Too many failed password attempts today. Database management is locked until tomorrow.");
+}
+
 bool DbManagementDialog::isLockedOut()
 {
     QSqlDatabase db = DatabaseManager::instance().getDatabase();
     if (!db.isOpen()) return false;
+    if (g_authCounterUnavailable) return true;
 
     QString today = QDate::currentDate().toString("yyyy-MM-dd");
 
     QSqlQuery q(db);
     q.prepare("SELECT value FROM app_settings WHERE key = ?");
     q.addBindValue("db_auth_fail_date");
-    if (!q.exec() || !q.next()) return false;
+    if (!q.exec()) {
+        g_authCounterUnavailable = true;
+        return true;
+    }
+    if (!q.next()) return false;
 
     QString storedDate = q.value(0).toString();
     if (storedDate != today) return false;
@@ -1313,7 +1432,11 @@ bool DbManagementDialog::isLockedOut()
     QSqlQuery q2(db);
     q2.prepare("SELECT value FROM app_settings WHERE key = ?");
     q2.addBindValue("db_auth_fail_count");
-    if (!q2.exec() || !q2.next()) return false;
+    if (!q2.exec()) {
+        g_authCounterUnavailable = true;
+        return true;
+    }
+    if (!q2.next()) return false;
 
     int count = q2.value(0).toInt();
     return count >= MAX_DAILY_ATTEMPTS;
@@ -1323,20 +1446,29 @@ int DbManagementDialog::remainingAttempts()
 {
     QSqlDatabase db = DatabaseManager::instance().getDatabase();
     if (!db.isOpen()) return MAX_DAILY_ATTEMPTS;
+    if (g_authCounterUnavailable) return 0;
 
     QString today = QDate::currentDate().toString("yyyy-MM-dd");
 
     QSqlQuery q(db);
     q.prepare("SELECT value FROM app_settings WHERE key = ?");
     q.addBindValue("db_auth_fail_date");
-    if (!q.exec() || !q.next()) return MAX_DAILY_ATTEMPTS;
+    if (!q.exec()) {
+        g_authCounterUnavailable = true;
+        return 0;
+    }
+    if (!q.next()) return MAX_DAILY_ATTEMPTS;
 
     if (q.value(0).toString() != today) return MAX_DAILY_ATTEMPTS;
 
     QSqlQuery q2(db);
     q2.prepare("SELECT value FROM app_settings WHERE key = ?");
     q2.addBindValue("db_auth_fail_count");
-    if (!q2.exec() || !q2.next()) return MAX_DAILY_ATTEMPTS;
+    if (!q2.exec()) {
+        g_authCounterUnavailable = true;
+        return 0;
+    }
+    if (!q2.next()) return MAX_DAILY_ATTEMPTS;
 
     return qMax(0, MAX_DAILY_ATTEMPTS - q2.value(0).toInt());
 }
@@ -1369,6 +1501,7 @@ void DbManagementDialog::recordFailedAttempt()
     upsertDate.addBindValue(today);
     if (!upsertDate.exec()) {
         qWarning() << "DB auth: Failed to update auth fail date:" << upsertDate.lastError().text();
+        g_authCounterUnavailable = true;
         if (transactionStarted) db.rollback();
         return;
     }
@@ -1379,17 +1512,19 @@ void DbManagementDialog::recordFailedAttempt()
     upsertCount.addBindValue(QString::number(currentCount + 1));
     if (!upsertCount.exec()) {
         qWarning() << "DB auth: Failed to update auth fail count:" << upsertCount.lastError().text();
+        g_authCounterUnavailable = true;
         if (transactionStarted) db.rollback();
         return;
     }
 
     
     
-    if (transactionStarted) {
-        if (!db.commit()) {
-            qWarning() << "DbManagementDialog: Failed to commit failed attempt record:"
-                       << db.lastError().text();
-            db.rollback();
-        }
+    if (transactionStarted && !db.commit()) {
+        qWarning() << "DbManagementDialog: Failed to commit failed attempt record:"
+                   << db.lastError().text();
+        db.rollback();
+        g_authCounterUnavailable = true;
+        return;
     }
+    g_authCounterUnavailable = false;
 }

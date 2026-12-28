@@ -10,6 +10,7 @@
 #include <QApplication>
 #include <QDateTime>
 #include <QFile>
+#include <QSaveFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -21,8 +22,13 @@
 #include <QtConcurrent>
 #include <QCryptographicHash>
 #include <QStorageInfo>
+#include <QSet>
+#include <QHash>
+#include <QUuid>
+#include <QRegularExpression>
 #include <functional>
 #include <limits>
+#include <cmath>
 
 namespace DctbExporter {
 
@@ -48,6 +54,7 @@ static qint64 estimateTaskJsonSize(const QJsonObject& taskObj)
 static QJsonObject serializeTask(const TaskRecord& task, TaskRepository* repo,
                                   const ProgressCallback& onProgress = nullptr,
                                   std::atomic<bool>* cancelFlag = nullptr,
+                                  std::atomic<bool>* dialogCancelFlag = nullptr,
                                   QString* outError = nullptr)
 {
     QJsonObject taskObj;
@@ -96,11 +103,11 @@ static QJsonObject serializeTask(const TaskRecord& task, TaskRepository* repo,
 
     
     taskObj["isDeleted"] = task.isDeleted;
-    taskObj["deletedAt"] = task.deletedAt.isValid() ? task.deletedAt.toString(Qt::ISODate) : QString();
+    taskObj["deletedAt"] = task.deletedAt.isValid() ? task.deletedAt.toString(Qt::ISODateWithMs) : QString();
 
     
     taskObj["isArchived"]     = task.isArchived;
-    taskObj["archivedAt"]     = task.archivedAt.isValid() ? task.archivedAt.toString(Qt::ISODate) : QString();
+    taskObj["archivedAt"]     = task.archivedAt.isValid() ? task.archivedAt.toString(Qt::ISODateWithMs) : QString();
 
     bool exportFileDetails = task.hasFileDetails && (task.status == Task::Status::Completed || task.isArchived);
     taskObj["hasFileDetails"] = exportFileDetails;
@@ -114,12 +121,28 @@ static QJsonObject serializeTask(const TaskRecord& task, TaskRepository* repo,
         if (exportFileDetails) {
             static constexpr int PAGE_SIZE = 5000;
             int offset = 0;
+            int loaderIndex = 0;
+            
+            
+            
+            using PageLoader = std::function<QList<FileRecord>(int loadOffset, bool* ok)>;
+            QList<PageLoader> loaders;
+            loaders.append([repo, &task](int loadOffset, bool* ok) {
+                return repo->getPrimaryFileRecordsPaginated(task.id, loadOffset, PAGE_SIZE, 0, ok);
+                });
+            for (int destIndex = 1; destIndex < task.destinationPaths.size(); ++destIndex) {
+                loaders.append([repo, taskId = task.id, destIndex](int loadOffset, bool* ok) {
+                    return repo->getFileRecordsPaginatedBySubtask(taskId, QString::number(destIndex),
+                        loadOffset, PAGE_SIZE, 0, ok);
+                    });
+            }
             int totalExported = 0;
-            forever {
-                if (cancelFlag && cancelFlag->load()) break;
+            while (loaderIndex < loaders.size()) {
+                if ((cancelFlag && cancelFlag->load()) ||
+                    (dialogCancelFlag && dialogCancelFlag->load())) break;
                 
                 bool pageOk = true;
-                QList<FileRecord> page = repo->getPrimaryFileRecordsPaginated(task.id, offset, PAGE_SIZE, 0, &pageOk);
+                QList<FileRecord> page = loaders[loaderIndex](offset, &pageOk);
                 if (!pageOk) {
                     if (outError) {
                         *outError = QCoreApplication::translate("DctbExporter",
@@ -128,7 +151,11 @@ static QJsonObject serializeTask(const TaskRecord& task, TaskRepository* repo,
                     }
                     break;
                 }
-                if (page.isEmpty()) break;
+                if (page.isEmpty()) {
+                    ++loaderIndex;
+                    offset = 0;
+                    continue;
+                }
                 for (const FileRecord& fr : page) {
                     QJsonObject frObj;
                     frObj["filePath"]        = fr.filePath;
@@ -141,9 +168,9 @@ static QJsonObject serializeTask(const TaskRecord& task, TaskRepository* repo,
                     frObj["errorMessage"]    = fr.errorMessage;
                     frObj["checksum"]        = fr.checksum;
                     frObj["checksumType"]    = static_cast<int>(fr.checksumType);
-                    frObj["checksumDate"]    = fr.checksumDate.isValid()  ? fr.checksumDate.toString(Qt::ISODate)  : QString();
+                    frObj["checksumDate"]    = fr.checksumDate.isValid()  ? fr.checksumDate.toString(Qt::ISODateWithMs)  : QString();
                     frObj["destinationPath"] = fr.destinationPath;
-                    frObj["createdDate"]     = fr.createdDate.isValid()   ? fr.createdDate.toString(Qt::ISODate)   : QString();
+                    frObj["createdDate"]     = fr.createdDate.isValid()   ? fr.createdDate.toString(Qt::ISODateWithMs)   : QString();
                     frObj["subtaskId"]       = fr.subtaskId;
                     fileRecordsArray.append(frObj);
                 }
@@ -152,19 +179,37 @@ static QJsonObject serializeTask(const TaskRecord& task, TaskRepository* repo,
                 if (onProgress) {
                     onProgress(page.size());
                 }
-                if (page.size() < PAGE_SIZE) break;
+                if (page.size() < PAGE_SIZE) {
+                    ++loaderIndex;
+                    offset = 0;
+                }
             }
         }
         taskObj["fileRecords"] = fileRecordsArray;
+        
+        
+        taskObj["fileRecordFormat"] = QStringLiteral("perDestination");
+
+        if (outError && !outError->isEmpty()) return taskObj;
 
         
-        QMap<QString, SubTaskTimeRecord> subTaskTimes = repo->getSubTaskTimeRecords(task.id);
+        bool subTaskTimesOk = true;
+        QMap<QString, SubTaskTimeRecord> subTaskTimes = repo->getSubTaskTimeRecords(task.id, &subTaskTimesOk);
+        if (!subTaskTimesOk) {
+            if (outError) {
+                *outError = QCoreApplication::translate("DctbExporter",
+                    "Failed to read the subtask time records of task \"%1\". Export aborted.")
+                                .arg(task.name);
+            }
+            return taskObj;
+        }
         QJsonArray subTaskTimesArray;
         for (auto it = subTaskTimes.constBegin(); it != subTaskTimes.constEnd(); ++it) {
             QJsonObject stObj;
             stObj["subTaskId"]    = it.value().subTaskId;
-            stObj["startTime"]    = it.value().startTime.isValid() ? it.value().startTime.toString(Qt::ISODate) : QString();
-            stObj["endTime"]      = it.value().endTime.isValid()   ? it.value().endTime.toString(Qt::ISODate)   : QString();
+            
+            stObj["startTime"]    = it.value().startTime.isValid() ? it.value().startTime.toString(Qt::ISODateWithMs) : QString();
+            stObj["endTime"]      = it.value().endTime.isValid()   ? it.value().endTime.toString(Qt::ISODateWithMs)   : QString();
             stObj["durationMs"]   = QString::number(it.value().durationMs);
             stObj["avgSpeedMBps"] = it.value().avgSpeedMBps;
             subTaskTimesArray.append(stObj);
@@ -208,24 +253,23 @@ static DctbRootResult buildDctbRoot(const QJsonArray& tasksArray)
 
 static bool writeJsonToFile(const QString& filePath, const QByteArray& jsonBytes, QString* outError = nullptr)
 {
-    QFile file(filePath);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly)) {
         if (outError) *outError = QCoreApplication::translate("DctbExporter", "Cannot open file for writing: %1").arg(file.errorString());
         return false;
     }
 
-    qint64 bytesWritten = file.write(jsonBytes);
-    bool flushOk = file.flush();
-    QFile::FileError flushError = file.error();
-    QString closeError = file.errorString();
-    file.close();
-
+    const qint64 bytesWritten = file.write(jsonBytes);
     if (bytesWritten != jsonBytes.size()) {
         if (outError) *outError = QCoreApplication::translate("DctbExporter", "Disk full or write error: wrote %1 of %2 bytes").arg(bytesWritten).arg(jsonBytes.size());
         return false;
     }
-    if (!flushOk || flushError != QFile::NoError) {
-        if (outError) *outError = QCoreApplication::translate("DctbExporter", "Flush failed: %1").arg(closeError);
+    if (!file.flush() || file.error() != QFile::NoError) {
+        if (outError) *outError = QCoreApplication::translate("DctbExporter", "Flush failed: %1").arg(file.errorString());
+        return false;
+    }
+    if (!file.commit()) {
+        if (outError) *outError = QCoreApplication::translate("DctbExporter", "Failed to replace file: %1").arg(file.errorString());
         return false;
     }
     return true;
@@ -284,6 +328,23 @@ ExportResult exportTasksSmart(
 
     result.outputDir = outputDir;
 
+    
+    
+    
+    QSet<QString> staleSameStemPaths;
+    {
+        const QRegularExpression sameStemPattern(
+            QStringLiteral("^(") + QRegularExpression::escape(stem)
+                + QStringLiteral("(|_\\d{4}))\\.dctb$"),
+            QRegularExpression::CaseInsensitiveOption);
+        const QStringList candidates = QDir(outputDir).entryList(
+            { stem + QStringLiteral(".dctb"), stem + QStringLiteral("_*.dctb") }, QDir::Files);
+        for (const QString& name : candidates) {
+            if (sameStemPattern.match(name).hasMatch()) {
+                staleSameStemPaths.insert(outputDir + "/" + name);
+            }
+        }
+    }
     
     qint64 estimatedSize = 0;
     {
@@ -357,10 +418,39 @@ ExportResult exportTasksSmart(
 
     
     
-    
+    QSet<QString> preExistingOutputPaths;
+    QHash<QString, QString> originalBackups;
+    auto preserveExistingFile = [&](const QString& filePath) {
+        if (!QFileInfo::exists(filePath)) return true;
+        preExistingOutputPaths.insert(filePath);
+        if (originalBackups.contains(filePath)) return true;
+
+        const QString backupPath = filePath + QStringLiteral(".backup-%1")
+            .arg(QUuid::createUuid().toString(QUuid::Id128));
+        if (!QFile::copy(filePath, backupPath)) {
+            QFile::remove(backupPath);
+            result.errorMessage = QCoreApplication::translate("DctbExporter",
+                "Failed to preserve the existing backup before export: %1").arg(filePath);
+            return false;
+        }
+        originalBackups.insert(filePath, backupPath);
+        return true;
+    };
+
     auto cleanupFiles = [&]() {
         for (const QString& path : result.filePaths) {
-            QFile::remove(path);
+            const auto backup = originalBackups.constFind(path);
+            if (backup != originalBackups.constEnd()) {
+                if (QFile::exists(path) && !QFile::remove(path)) {
+                    qWarning() << "DCTB export: failed to remove new output before restoring backup:" << path;
+                }
+                if (!QFile::rename(backup.value(), path)) {
+                    qWarning() << "DCTB export: failed to restore original backup; preserved at"
+                               << backup.value();
+                }
+            } else if (!preExistingOutputPaths.contains(path)) {
+                QFile::remove(path);
+            }
         }
         result.filePaths.clear();
         result.taskCounts.clear();
@@ -422,6 +512,9 @@ ExportResult exportTasksSmart(
         
         result.filePaths.append(filePath);
 
+        if (!preserveExistingFile(filePath)) {
+            return false;
+        }
         if (!writeJsonToFile(filePath, rootResult.jsonBytes, &result.errorMessage)) {
             return false;
         }
@@ -453,6 +546,14 @@ ExportResult exportTasksSmart(
         return true;
     };
 
+    const bool hasInternalProgress = safeProgress != nullptr;
+    std::atomic<bool> dialogCancelFlag{false};
+    auto isCancelRequested = [&]() {
+        if (cancelFlag && cancelFlag->load()) return true;
+        if (dialogCancelFlag.load()) return true;
+        return hasInternalProgress && (!safeProgress || safeProgress->wasCanceled());
+    };
+
     int cumulativeProgress = 0;
     int completedTaskCount = 0;
 
@@ -474,7 +575,7 @@ ExportResult exportTasksSmart(
             safeProgress->setLabelText(QCoreApplication::translate("DctbExporter", "Exporting task %1/%2...").arg(i + 1).arg(totalTasks));
             QApplication::processEvents();
             
-            if (!safeProgress) {
+            if (isCancelRequested()) {
                 cleanupFiles();
                 result.cancelled = true;
                 return result;
@@ -484,11 +585,17 @@ ExportResult exportTasksSmart(
         ProgressCallback onProgress = nullptr;
         if (safeProgress) {
             
-            onProgress = [safeProgress, &cumulativeProgress](int batchCount) mutable {
-                if (!safeProgress) return;
+            onProgress = [safeProgress, &cumulativeProgress, &dialogCancelFlag](int batchCount) mutable {
+                if (!safeProgress) {
+                    dialogCancelFlag.store(true);
+                    return;
+                }
                 cumulativeProgress += batchCount;
                 safeProgress->setValue(qMin(cumulativeProgress, safeProgress->maximum()));
                 QApplication::processEvents();
+                if (!safeProgress || safeProgress->wasCanceled()) {
+                    dialogCancelFlag.store(true);
+                }
             };
         } else if (progressCb) {
             int taskIndex = i;
@@ -498,10 +605,11 @@ ExportResult exportTasksSmart(
         }
 
         QString serializeError;
-        QJsonObject taskObj = serializeTask(completedTasks[i], repo, onProgress, cancelFlag, &serializeError);
+        QJsonObject taskObj = serializeTask(completedTasks[i], repo, onProgress,
+                                            cancelFlag, &dialogCancelFlag, &serializeError);
 
         
-        if (cancelFlag && cancelFlag->load()) {
+        if (isCancelRequested()) {
             cleanupFiles();
             if (safeProgress) safeProgress->close();
             result.cancelled = true;
@@ -525,7 +633,7 @@ ExportResult exportTasksSmart(
             safeProgress->setValue(cumulativeProgress);
             QApplication::processEvents();
             
-            if (!safeProgress) {
+            if (isCancelRequested()) {
                 cleanupFiles();
                 result.cancelled = true;
                 return result;
@@ -561,7 +669,7 @@ ExportResult exportTasksSmart(
     }
 
     
-    if (cancelFlag && cancelFlag->load()) {
+    if (isCancelRequested()) {
         cleanupFiles();
         if (safeProgress) safeProgress->close();
         result.cancelled = true;
@@ -580,6 +688,20 @@ ExportResult exportTasksSmart(
     if (safeProgress) {
         safeProgress->setValue(qMax(progressMax, 1));
         safeProgress->close();
+    }
+
+    
+    for (const QString& stalePath : staleSameStemPaths) {
+        if (result.filePaths.contains(stalePath)) continue;
+        if (QFile::exists(stalePath) && !QFile::remove(stalePath)) {
+            qWarning() << "DCTB export: failed to remove stale export file from a previous export:" << stalePath;
+        }
+    }
+
+    for (const QString& backupPath : originalBackups) {
+        if (!QFile::remove(backupPath)) {
+            qWarning() << "DCTB export: failed to remove temporary original-backup copy:" << backupPath;
+        }
     }
 
     return result;
@@ -615,6 +737,17 @@ bool validateDctbFormat(const QJsonObject& root)
     for (int i = 0; i < tasksArray.size(); ++i) {
         if (!tasksArray[i].isObject()) {
             qWarning() << "DCTB tasks[" << i << "] is not an object";
+            return false;
+        }
+        
+        
+        
+        const QJsonObject taskObj = tasksArray[i].toObject();
+        
+        
+        
+        if (taskObj.contains(QStringLiteral("fileRecords")) && !taskObj.value(QStringLiteral("fileRecords")).isArray()) {
+            qWarning() << "DCTB tasks[" << i << "] fileRecords is not an array";
             return false;
         }
     }

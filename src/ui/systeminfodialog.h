@@ -86,6 +86,7 @@ public slots:
 
 signals:
     void infoCollected(const SystemInfoData& data);
+    void collectionFinished();
 
 private:
     double getCpuUsage();
@@ -107,6 +108,7 @@ private:
 class SystemInfoDialog : public QDialog
 {
     Q_OBJECT
+    friend class TestE2EUsageFlow;
 
 public:
     explicit SystemInfoDialog(QWidget *parent = nullptr);
@@ -114,6 +116,7 @@ public:
 
 private slots:
     void onInfoCollected(const SystemInfoData& data);
+    void onCollectionFinished();
     void requestUpdate();
 
 protected:
@@ -154,6 +157,7 @@ private:
     QVector<QSpacerItem*> m_diskSpacers;
     QTimer* m_diskScrollBarHideTimer = nullptr;
     bool m_diskScrollBarVisible = false;
+    bool m_updateInFlight = false;
 };
 
 #endif 

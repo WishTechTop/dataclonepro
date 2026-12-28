@@ -155,6 +155,8 @@ public:
     TaskConfig getTaskConfig() const;
     void setTaskConfig(const TaskConfig& config);
     void clearForm();
+    
+    bool isFormBlank() const;
 
     
     void onDriveChanged();
@@ -163,6 +165,8 @@ public:
     void releaseDriveHandle(const QString& drive);
 
     void refreshChecksumAlgorithms();
+    
+    void removeTemporarilyShownChecksums();
     void releaseAllDriveHandles();
 
     void unmarkDriveAsRemoved(const QString& driveRoot);
@@ -199,6 +203,7 @@ public:
 
       
     static QString getDriveRoot(const QString& path);
+    static bool isTaskOnDrive(const TaskConfig& config, const QString& drivePath);
 
 signals:
     void createTaskRequested();
@@ -299,12 +304,18 @@ private:
     
     class MacOSDeviceMonitor* m_deviceMonitor = nullptr;
     QTimer* m_refreshDebounceTimer;
+    QFileSystemWatcher* m_volumesWatcher = nullptr;
+    QSet<QString> m_processedMacUnmounts;
 #endif
 
     
     QString m_savedSelectedPath;
     QSet<QString> m_savedExpandedPaths;
     bool m_isRefreshing = false;
+    
+    int m_defaultChecksumValue = -1;
+    bool m_defaultDest2Visible = false;
+    bool m_defaultDest3Visible = false;
     bool m_pendingRefresh = false;  
 
     

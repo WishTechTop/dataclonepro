@@ -8,6 +8,8 @@
 #include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QCryptographicHash>
 #include <QRandomGenerator>
@@ -135,6 +137,20 @@ QString SecureStorage::retrievePassword(const QString& service, const QString& a
 #elif defined(Q_OS_LINUX)
     QString result = m_available ? retrievePasswordLinux(service, account)
                                  : retrievePasswordFallback(service, account);
+    if (m_available) {
+        
+        if (result.isEmpty() && m_lastError.isEmpty()) {
+            result = retrievePasswordFallback(service, account);
+            if (!result.isEmpty()) {
+                
+                if (storePasswordLinux(service, account, result)) {
+                    deletePasswordFallback(service, account);
+                } else {
+                    qWarning() << "SecureStorage: Failed to migrate fallback password to Linux Secret Service; fallback preserved";
+                }
+            }
+        }
+    }
 #else
     QString result = retrievePasswordFallback(service, account);
 #endif
@@ -176,14 +192,37 @@ bool SecureStorage::deletePassword(const QString& service, const QString& accoun
 
 #ifdef Q_OS_WIN
 
+static QString windowsCredentialComponentHash(const QString& value)
+{
+    return QString::fromLatin1(QCryptographicHash::hash(value.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+static QString windowsCredentialTargetName(const QString& service, const QString& account)
+{
+    
+    return QStringLiteral("DataClonePro:v2:%1:%2")
+        .arg(windowsCredentialComponentHash(service), windowsCredentialComponentHash(account));
+}
+
+static QString windowsLegacyCredentialTargetName(const QString& service, const QString& account)
+{
+    return QString("%1:%2").arg(service, account);
+}
+
 bool SecureStorage::storePasswordWindows(const QString& service, const QString& account, const QString& password)
 {
-    QString targetName = QString("%1:%2").arg(service, account);
+    const QString targetName = windowsCredentialTargetName(service, account);
 
     
     std::wstring targetNameW = targetName.toStdWString();
     std::wstring accountW = account.toStdWString();
     std::wstring passwordW = password.toStdWString();
+    
+    if (passwordW.size() > 1280) {
+        m_lastError = tr("Password exceeds the Windows Credential Manager limit of 1280 characters.");
+        emit errorOccurred(m_lastError);
+        return false;
+    }
 
     CREDENTIALW cred = {0};
     cred.Type = CRED_TYPE_GENERIC;
@@ -209,44 +248,71 @@ bool SecureStorage::storePasswordWindows(const QString& service, const QString& 
 
 QString SecureStorage::retrievePasswordWindows(const QString& service, const QString& account)
 {
-    QString targetName = QString("%1:%2").arg(service, account);
-    std::wstring targetNameW = targetName.toStdWString();
-    PCREDENTIALW cred = nullptr;
-
-    if (CredReadW(targetNameW.c_str(), CRED_TYPE_GENERIC, 0, &cred)) {
-        QString password = QString::fromWCharArray(
-            reinterpret_cast<const wchar_t*>(cred->CredentialBlob),
-            cred->CredentialBlobSize / sizeof(wchar_t)
-        );
-        CredFree(cred);
-        return password;
-    } else {
-        DWORD error = GetLastError();
-        if (error != ERROR_NOT_FOUND) {
-            m_lastError = QString("Failed to retrieve password: %1").arg(error);
-            emit errorOccurred(m_lastError);
+    auto readCredential = [](const QString& targetName, DWORD& error) -> QString {
+        const std::wstring targetNameW = targetName.toStdWString();
+        PCREDENTIALW cred = nullptr;
+        if (CredReadW(targetNameW.c_str(), CRED_TYPE_GENERIC, 0, &cred)) {
+            const QString password = QString::fromWCharArray(
+                reinterpret_cast<const wchar_t*>(cred->CredentialBlob),
+                cred->CredentialBlobSize / sizeof(wchar_t));
+            CredFree(cred);
+            error = ERROR_SUCCESS;
+            return password;
         }
+        error = GetLastError();
+        return QString();
+    };
+
+    DWORD error = ERROR_SUCCESS;
+    QString password = readCredential(windowsCredentialTargetName(service, account), error);
+    if (error == ERROR_SUCCESS) return password;
+    if (error != ERROR_NOT_FOUND) {
+        m_lastError = QString("Failed to retrieve password: %1").arg(error);
+        emit errorOccurred(m_lastError);
         return QString();
     }
+
+    
+    password = readCredential(windowsLegacyCredentialTargetName(service, account), error);
+    if (error == ERROR_SUCCESS || error == ERROR_NOT_FOUND) return password;
+
+    m_lastError = QString("Failed to retrieve password: %1").arg(error);
+    emit errorOccurred(m_lastError);
+    return QString();
 }
 
 bool SecureStorage::deletePasswordWindows(const QString& service, const QString& account)
 {
-    QString targetName = QString("%1:%2").arg(service, account);
-    std::wstring targetNameW = targetName.toStdWString();
+    const QStringList targetNames = {
+        windowsCredentialTargetName(service, account),
+        windowsLegacyCredentialTargetName(service, account)
+    };
+    bool success = true;
+    bool deleted = false;
+    DWORD lastError = ERROR_SUCCESS;
 
-    if (CredDeleteW(targetNameW.c_str(), CRED_TYPE_GENERIC, 0)) {
-        qDebug() << "SecureStorage: Password deleted from Windows Credential Manager";
-        return true;
-    } else {
-        DWORD error = GetLastError();
-        if (error == ERROR_NOT_FOUND) {
-            return true; 
+    for (const QString& targetName : targetNames) {
+        const std::wstring targetNameW = targetName.toStdWString();
+        if (CredDeleteW(targetNameW.c_str(), CRED_TYPE_GENERIC, 0)) {
+            deleted = true;
+            continue;
         }
-        m_lastError = QString("Failed to delete password: %1").arg(error);
-        emit errorOccurred(m_lastError);
-        return false;
+
+        const DWORD error = GetLastError();
+        if (error != ERROR_NOT_FOUND) {
+            success = false;
+            lastError = error;
+        }
     }
+
+    if (deleted) {
+        qDebug() << "SecureStorage: Password deleted from Windows Credential Manager";
+    }
+    if (!success) {
+        m_lastError = QString("Failed to delete password: %1").arg(lastError);
+        emit errorOccurred(m_lastError);
+    }
+    return success;
 }
 
 #endif 
@@ -291,27 +357,36 @@ bool SecureStorage::storePasswordMac(const QString& service, const QString& acco
     QByteArray accountUtf8 = account.toUtf8();
     QByteArray passwordUtf8 = password.toUtf8();
 
-    CFDictionaryRef deleteQuery = createSecItemQuery(serviceUtf8, accountUtf8);
-    SecItemDelete(deleteQuery);
-    CFRelease(deleteQuery);
-
     CFStringRef cfService = CFStringCreateWithCString(kCFAllocatorDefault, serviceUtf8.constData(), kCFStringEncodingUTF8);
     CFStringRef cfAccount = CFStringCreateWithCString(kCFAllocatorDefault, accountUtf8.constData(), kCFStringEncodingUTF8);
     CFDataRef cfPassword = CFDataCreate(kCFAllocatorDefault,
         reinterpret_cast<const UInt8*>(passwordUtf8.constData()), passwordUtf8.size());
 
-    CFStringRef keys[] = { kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData };
-    CFTypeRef values[] = { kSecClassGenericPassword, cfService, cfAccount, cfPassword };
-
+    CFStringRef addKeys[] = { kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData };
+    CFTypeRef addValues[] = { kSecClassGenericPassword, cfService, cfAccount, cfPassword };
     CFDictionaryRef addDict = CFDictionaryCreate(kCFAllocatorDefault,
-        (const void**)keys, (const void**)values, 4,
+        (const void**)addKeys, (const void**)addValues, 4,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+    CFStringRef updateKeys[] = { kSecValueData };
+    CFTypeRef updateValues[] = { cfPassword };
+    CFDictionaryRef updateDict = CFDictionaryCreate(kCFAllocatorDefault,
+        (const void**)updateKeys, (const void**)updateValues, 1,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 
     CFRelease(cfService);
     CFRelease(cfAccount);
     CFRelease(cfPassword);
 
-    OSStatus status = SecItemAdd(addDict, nullptr);
+    
+    CFDictionaryRef query = createSecItemQuery(serviceUtf8, accountUtf8);
+    OSStatus status = SecItemUpdate(query, updateDict);
+    CFRelease(query);
+    CFRelease(updateDict);
+
+    if (status == errSecItemNotFound) {
+        status = SecItemAdd(addDict, nullptr);
+    }
     CFRelease(addDict);
 
     if (status == errSecSuccess) {
@@ -423,7 +498,12 @@ QString SecureStorage::retrievePasswordLinux(const QString& service, const QStri
     }
     
     if (process.exitCode() == 0) {
-        return QString::fromUtf8(process.readAllStandardOutput()).trimmed();
+        QByteArray output = process.readAllStandardOutput();
+        
+        if (output.endsWith('\n')) {
+            output.chop(1);
+        }
+        return QString::fromUtf8(output);
     } else {
         QString error = QString(process.readAllStandardError());
         if (!error.contains("not found")) {
@@ -512,6 +592,34 @@ static QString fallbackFilePathLegacy(const QString& service, const QString& acc
         .arg(QString(QCryptographicHash::hash(account.toUtf8(), QCryptographicHash::Sha256).toHex()).left(16));
 }
 
+
+static bool writePasswordFileAtomically(const QString& filePath, const QByteArray& encrypted)
+{
+    QSaveFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly)) {
+        qWarning() << "SecureStorage: Failed to open password file for atomic write:"
+                   << file.errorString();
+        return false;
+    }
+
+    file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+    QDataStream stream(&file);
+    stream << encrypted;
+    if (stream.status() != QDataStream::Ok || file.error() != QFile::NoError) {
+        qWarning() << "SecureStorage: Failed to write password data:"
+                   << "stream status=" << stream.status()
+                   << "file error=" << file.errorString();
+        file.cancelWriting();
+        return false;
+    }
+
+    if (!file.commit()) {
+        qWarning() << "SecureStorage: Failed to commit password data:" << file.errorString();
+        return false;
+    }
+    return true;
+}
+
 bool SecureStorage::storePasswordFallback(const QString& service, const QString& account, const QString& password)
 {
     
@@ -529,48 +637,32 @@ bool SecureStorage::storePasswordFallback(const QString& service, const QString&
     }
 
     QString filePath = fallbackFilePath(service, account);
-
-    QFile file(filePath);
-    if (file.open(QIODevice::WriteOnly)) {
-        QDataStream stream(&file);
-        stream << encrypted;
-        if (stream.status() != QDataStream::Ok || file.error() != QFile::NoError) {
-            qWarning() << "SecureStorage: Failed to write password data:"
-                       << "stream status=" << stream.status()
-                       << "file error=" << file.errorString();
-            file.close();
-            file.remove();
-            m_lastError = "Failed to write password data";
-            emit errorOccurred(m_lastError);
-            return false;
-        }
-        file.close();
-
-        file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
-
-        
-        QString legacyPath = fallbackFilePathLegacy(service, account);
-        if (QFile::exists(legacyPath)) {
-            QFile::remove(legacyPath);
-        }
-
-        qDebug() << "SecureStorage: Password stored in fallback encrypted file";
-        return true;
+    if (!writePasswordFileAtomically(filePath, encrypted)) {
+        m_lastError = "Failed to write password file";
+        emit errorOccurred(m_lastError);
+        return false;
     }
 
-    m_lastError = "Failed to write password file";
-    emit errorOccurred(m_lastError);
-    return false;
+    
+    QString legacyPath = fallbackFilePathLegacy(service, account);
+    if (QFile::exists(legacyPath) && !QFile::remove(legacyPath)) {
+        qWarning() << "SecureStorage: Failed to remove legacy password file after commit:" << legacyPath;
+    }
+
+    qDebug() << "SecureStorage: Password stored in fallback encrypted file";
+    return true;
 }
 
 QString SecureStorage::retrievePasswordFallback(const QString& service, const QString& account)
 {
     
     QString filePath = fallbackFilePath(service, account);
+    bool isLegacy = false;
 
-    if (!QFile::exists(filePath)) {
+    if (!QFileInfo(filePath).isFile()) {
         filePath = fallbackFilePathLegacy(service, account);
-        if (!QFile::exists(filePath)) {
+        isLegacy = true;
+        if (!QFileInfo(filePath).isFile()) {
             return QString();
         }
     }
@@ -600,28 +692,19 @@ QString SecureStorage::retrievePasswordFallback(const QString& service, const QS
         }
         QByteArray decrypted = decrypt(encrypted, key);
 
-        if (!decrypted.isEmpty()) {
-            bool isLegacy = filePath.contains(QStringLiteral(".secure_"));
+        
+        if (isLegacy && !decrypted.isEmpty()) {
             QByteArray reEncrypted = encrypt(decrypted, key);
-            if (!reEncrypted.isEmpty()) {
-                QString rewritePath = isLegacy ? fallbackFilePath(service, account) : filePath;
-                QFile rewriteFile(rewritePath);
-                if (rewriteFile.open(QIODevice::WriteOnly)) {
-                    QDataStream rewriteStream(&rewriteFile);
-                    rewriteStream << reEncrypted;
-                    if (rewriteStream.status() != QDataStream::Ok || rewriteFile.error() != QFile::NoError) {
-                        qWarning() << "SecureStorage: Failed to rewrite password data during migration";
-                        rewriteFile.close();
-                        rewriteFile.remove();
-                    } else {
-                        rewriteFile.close();
-                        rewriteFile.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
-                        if (isLegacy) {
-                            QFile::remove(filePath);
-                        }
-                        qDebug() << "SecureStorage: Migrated fallback data to machine-specific directory";
-                    }
+            if (!reEncrypted.isEmpty()
+                    && writePasswordFileAtomically(fallbackFilePath(service, account), reEncrypted)) {
+                
+                if (!QFile::remove(filePath)) {
+                    qWarning() << "SecureStorage: Failed to remove legacy password file after migration:" << filePath;
+                } else {
+                    qDebug() << "SecureStorage: Migrated fallback data to machine-specific directory";
                 }
+            } else {
+                qWarning() << "SecureStorage: Failed to migrate password data atomically; legacy file preserved";
             }
         }
 
@@ -639,15 +722,22 @@ bool SecureStorage::deletePasswordFallback(const QString& service, const QString
     QString newPath = fallbackFilePath(service, account);
     QString legacyPath = fallbackFilePathLegacy(service, account);
 
-    bool deletedAny = false;
-    if (QFile::exists(newPath)) {
-        deletedAny = QFile::remove(newPath);
-    }
-    if (QFile::exists(legacyPath)) {
-        deletedAny = QFile::remove(legacyPath) || deletedAny;
+    m_lastError.clear();
+    bool success = true;
+    const QStringList paths = { newPath, legacyPath };
+    for (const QString& path : paths) {
+        if (QFile::exists(path) && !QFile::remove(path)) {
+            success = false;
+            m_lastError = QString("Failed to delete password file: %1").arg(path);
+            qWarning() << "SecureStorage:" << m_lastError;
+        }
     }
 
-    return true; 
+    
+    if (!success) {
+        emit errorOccurred(m_lastError);
+    }
+    return success;
 }
 
 
@@ -855,7 +945,14 @@ QByteArray SecureStorage::decrypt(const QByteArray& data, const QByteArray& key)
     
     if (data.size() < HEADER_SIZE) {
         
-        return decryptLegacy(data, key);
+        const QByteArray legacy = decryptLegacy(data, key);
+        
+        
+        if (legacy.isEmpty() && !data.isEmpty()) {
+            m_lastError = "Stored secret is corrupted and cannot be decrypted";
+            qWarning() << "SecureStorage:" << m_lastError;
+        }
+        return legacy;
     }
     
     QByteArray iv = data.mid(0, IV_SIZE);

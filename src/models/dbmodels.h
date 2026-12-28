@@ -320,10 +320,10 @@ struct TaskQueryParams {
   
 struct SummaryStatistics {
     int taskCount = 0;            
-    int totalFiles = 0;           
-    int successFiles = 0;         
-    int failedFiles = 0;          
-    int skippedFiles = 0;         
+    qint64 totalFiles = 0;        
+    qint64 successFiles = 0;      
+    qint64 failedFiles = 0;       
+    qint64 skippedFiles = 0;      
     
     qint64 totalBytes = 0;        
     qint64 copiedBytes = 0;       

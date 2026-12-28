@@ -73,6 +73,13 @@ namespace {
 			QStyledItemDelegate::paint(painter, opt, index);
 		}
 	};
+
+	
+	
+	qint64 lazyTabCopiedBytes(const ProgressView::LazyTabInfo& info)
+	{
+		return info.copiedFileSize >= 0 ? info.copiedFileSize : info.totalFileSize - info.failedFileSize;
+	}
 } 
 
 ProgressView::ProgressView(QWidget* parent)
@@ -346,6 +353,7 @@ void ProgressView::setSubTasks(const QList<SubTaskProgress>& subTasks, bool para
 	m_lazyTabInfos.clear();
 	m_tabChecksumTypes.clear();
 	++m_lazyGeneration;
+	++m_pageFetchEpoch;
 	m_pendingFetchPages.clear();
 
 	resetSpeedCalculation();
@@ -483,7 +491,9 @@ void ProgressView::setSubTasksLazy(const QList<LazyTabInfo>& tabInfos, const Pag
 	m_subTasks.clear();
 	
 	++m_lazyGeneration;
+	++m_pageFetchEpoch;
 	m_pendingFetchPages.clear();
+	m_userPinnedTabs.clear();
 
 	resetSpeedCalculation();
 
@@ -554,7 +564,11 @@ void ProgressView::setSubTasksLazyDeferred(const QList<LazyTabInfo>& tabInfos, c
 	m_tabChecksumTypes.clear();
 	
 	++m_lazyGeneration;
+	++m_pageFetchEpoch;
+	
+	m_deferredFetchEpoch = m_pageFetchEpoch;
 	m_pendingFetchPages.clear();
+	m_userPinnedTabs.clear();
 
 	resetSpeedCalculation();
 
@@ -629,7 +643,8 @@ void ProgressView::updateLazyTabCounts(const QList<LazyTabInfo>& tabInfos)
 	}
 	else if (m_currentSubTaskIndex >= 0 && m_currentSubTaskIndex < m_lazyTabInfos.size()) {
 		const LazyTabInfo& info = m_lazyTabInfos[m_currentSubTaskIndex];
-		if (info.totalFileCount > 0) {
+		
+		{
 			m_summaryText = tr("Files: %1 | Size: %2")
 				.arg(fmtNum(info.totalFileCount))
 				.arg(formatSize(info.totalFileSize));
@@ -643,7 +658,8 @@ void ProgressView::updateLazyTabCounts(const QList<LazyTabInfo>& tabInfos)
 			totalFiles += info.totalFileCount;
 			totalSize += info.totalFileSize;
 		}
-		if (totalFiles > 0) {
+		
+		{
 			m_summaryText = tr("Files: %1 | Size: %2")
 				.arg(fmtNum(totalFiles))
 				.arg(formatSize(totalSize));
@@ -654,9 +670,12 @@ void ProgressView::updateLazyTabCounts(const QList<LazyTabInfo>& tabInfos)
 
 void ProgressView::updateLazyTabCountsWithData(const QList<LazyTabInfo>& tabInfos,
                                                  const QList<FileProgress>& firstPageData,
-                                                 ChecksumAlgorithm checksumType)
+                                                 ChecksumAlgorithm checksumType,
+                                                 int expectedGeneration)
 {
-	if (!m_lazyMode) return;
+	if (!m_lazyMode || (expectedGeneration >= 0 && expectedGeneration != m_lazyGeneration)) return;
+	
+	const bool prefetchedPageMatches = (m_pageFetchEpoch == m_deferredFetchEpoch);
 
 	m_lazyTabInfos = tabInfos;
 
@@ -671,7 +690,7 @@ void ProgressView::updateLazyTabCountsWithData(const QList<LazyTabInfo>& tabInfo
 	int currentTab = m_tabWidget->currentIndex();
 	if (currentTab < 0) currentTab = 0;
 	if (currentTab < m_tables.size()) {
-		if (currentTab == 0 && !firstPageData.isEmpty()) {
+		if (currentTab == 0 && prefetchedPageMatches && !firstPageData.isEmpty() && firstPageData.size() <= m_pageSize) {
 			
 			int totalItems = (currentTab < tabInfos.size()) ? tabInfos[currentTab].totalFileCount : 0;
 			QTableWidget* table = m_tables[currentTab];
@@ -771,59 +790,34 @@ void ProgressView::updateLazyTabCountsWithData(const QList<LazyTabInfo>& tabInfo
 			populateLazyPage(i);
 		}
 	}
-	if (!m_completionSummary.isEmpty()) {
+	if (!m_completionSummary.isEmpty() && m_currentSubTaskIndex < 0) {
 		m_summaryText = m_completionSummary;
 		emit summaryChanged(m_summaryText);
 	}
 	else if (m_currentSubTaskIndex >= 0 && m_currentSubTaskIndex < m_lazyTabInfos.size()) {
-		const LazyTabInfo& info = m_lazyTabInfos[m_currentSubTaskIndex];
-		if (info.totalFileCount > 0) {
-			int displayTotalFiles = info.totalFileCount;
-			int displaySuccessFiles = info.totalFileCount;
-			qint64 displayCopiedBytes = info.totalFileSize;
-			qint64 displayTotalBytes = info.totalFileSize;
-			QDateTime displayStartTime = info.startTime;
-			QDateTime displayEndTime = info.endTime;
-			double speed = 0.0;
-			QString speedStr;
-			if (info.avgSpeedMBps > 0) {
-				speedStr = formatSpeedMBps(info.avgSpeedMBps);
-			} else if (displayStartTime.isValid() && displayEndTime.isValid()) {
-				qint64 durationMs = displayStartTime.msecsTo(displayEndTime);
-				if (durationMs <= 0) durationMs = 1;
-				if (displayCopiedBytes > 0) {
-					speed = static_cast<double>(displayCopiedBytes) * 1000.0 / static_cast<double>(durationMs);
-					speedStr = formatSpeed(speed);
-				} else {
-					speedStr = "-";
-				}
-			} else {
-				speedStr = "-";
-			}
-			m_completionSummary = tr("Files: %1 | Completed: %2 | Failed: %3 | Progress: %4 / %5 | Speed: %6")
-				.arg(fmtNum(displayTotalFiles))
-				.arg(fmtNum(displaySuccessFiles))
-				.arg(0)
-				.arg(formatSize(displayCopiedBytes))
-				.arg(formatSize(displayTotalBytes))
-				.arg(speedStr);
-			m_summaryText = m_completionSummary;
-			emit summaryChanged(m_summaryText);
-		}
+		updateLazySubTaskSummary(m_currentSubTaskIndex);
 	}
 	else {
 		int totalFiles = 0;
+		int totalSuccessFiles = 0;
+		int totalFailedFiles = 0;
 		qint64 totalSize = 0;
+		qint64 failedSize = 0;
 		double totalAvgSpeedMBps = 0.0;
 		bool hasAvgSpeed = false;
 		for (const LazyTabInfo& info : m_lazyTabInfos) {
 			totalFiles += info.totalFileCount;
+			totalSuccessFiles += info.successFileCount;
+			totalFailedFiles += info.failedFileCount;
 			totalSize += info.totalFileSize;
+			failedSize += info.failedFileSize;
 			if (info.avgSpeedMBps > 0) {
 				totalAvgSpeedMBps += info.avgSpeedMBps;
 				hasAvgSpeed = true;
 			}
 		}
+		
+		const qint64 copiedSize = totalSize - failedSize;
 		if (totalFiles > 0) {
 			double speed = 0.0;
 			QString speedStr;
@@ -844,8 +838,8 @@ void ProgressView::updateLazyTabCountsWithData(const QList<LazyTabInfo>& tabInfo
 				if (earliestStart.isValid() && latestEnd.isValid()) {
 					qint64 durationMs = earliestStart.msecsTo(latestEnd);
 					if (durationMs <= 0) durationMs = 1;
-					if (totalSize > 0) {
-						speed = static_cast<double>(totalSize) * 1000.0 / static_cast<double>(durationMs);
+					if (copiedSize > 0) {
+						speed = static_cast<double>(copiedSize) * 1000.0 / static_cast<double>(durationMs);
 						speedStr = formatSpeed(speed);
 					} else {
 						speedStr = "-";
@@ -856,9 +850,9 @@ void ProgressView::updateLazyTabCountsWithData(const QList<LazyTabInfo>& tabInfo
 			}
 			m_completionSummary = tr("Files: %1 | Completed: %2 | Failed: %3 | Progress: %4 / %5 | Speed: %6")
 				.arg(fmtNum(totalFiles))
-				.arg(fmtNum(totalFiles))
-				.arg(0)
-				.arg(formatSize(totalSize))
+				.arg(fmtNum(totalSuccessFiles))
+				.arg(fmtNum(totalFailedFiles))
+				.arg(formatSize(copiedSize))
 				.arg(formatSize(totalSize))
 				.arg(speedStr);
 			m_summaryText = m_completionSummary;
@@ -868,6 +862,39 @@ void ProgressView::updateLazyTabCountsWithData(const QList<LazyTabInfo>& tabInfo
 			emit summaryChanged(m_summaryText);
 		}
 	}
+}
+
+
+
+
+void ProgressView::updateLazySubTaskSummary(int index)
+{
+	if (index < 0 || index >= m_lazyTabInfos.size()) return;
+	const LazyTabInfo& info = m_lazyTabInfos[index];
+	
+
+	const qint64 copiedBytes = lazyTabCopiedBytes(info);
+	QString speedStr;
+	if (info.avgSpeedMBps > 0) {
+		speedStr = formatSpeedMBps(info.avgSpeedMBps);
+	} else if (info.startTime.isValid() && info.endTime.isValid()) {
+		qint64 durationMs = info.startTime.msecsTo(info.endTime);
+		if (durationMs <= 0) durationMs = 1;
+		speedStr = copiedBytes > 0
+			? formatSpeed(static_cast<double>(copiedBytes) * 1000.0 / static_cast<double>(durationMs))
+			: QStringLiteral("-");
+	} else {
+		speedStr = QStringLiteral("-");
+	}
+	m_completionSummary = tr("Files: %1 | Completed: %2 | Failed: %3 | Progress: %4 / %5 | Speed: %6")
+		.arg(fmtNum(info.totalFileCount))
+		.arg(fmtNum(info.successFileCount))
+		.arg(fmtNum(info.failedFileCount))
+		.arg(formatSize(copiedBytes))
+		.arg(formatSize(info.totalFileSize))
+		.arg(speedStr);
+	m_summaryText = m_completionSummary;
+	emit summaryChanged(m_summaryText);
 }
 
 void ProgressView::stopRowRevealAnimation()
@@ -941,7 +968,8 @@ void ProgressView::populateLazyPage(int tabIndex)
 
 	
 	QPointer<ProgressView> self(this);
-	const int generation = m_lazyGeneration;
+	
+	const int generation = m_pageFetchEpoch;
 	QFuture<void> future = QtConcurrent::run([self, tabIndex, startRow, limit, currentPage, totalItems, fetcher, generation]() {
 		QList<FileProgress> pageFiles = fetcher(tabIndex, startRow, limit);
 
@@ -950,7 +978,7 @@ void ProgressView::populateLazyPage(int tabIndex)
 			if (!self) return;
 			
 			
-			if (self->m_lazyGeneration != generation) return;
+			if (self->m_pageFetchEpoch != generation) return;
 			
 			if (self->m_pendingFetchPages.value(tabIndex, -1) == currentPage) {
 				self->m_pendingFetchPages.remove(tabIndex);
@@ -1035,7 +1063,10 @@ void ProgressView::populateLazyPage(int tabIndex)
 			}
 
 			table->setUpdatesEnabled(true);
-			self->updatePaginationWidget(tabIndex, totalItems);
+			
+			
+			const int liveTotal = self->m_lazyTabInfos.value(tabIndex).totalFileCount;
+			self->updatePaginationWidget(tabIndex, liveTotal > 0 ? liveTotal : totalItems);
 			self->animateRowsReveal(table, dataRows);
 		}, Qt::QueuedConnection);
 	});
@@ -1325,7 +1356,9 @@ void ProgressView::clear()
 	m_tabChecksumTypes.clear();
 	m_loadedTabs.clear();
 	++m_lazyGeneration;
+	++m_pageFetchEpoch;
 	m_pendingFetchPages.clear();
+	m_userPinnedTabs.clear();
 	m_subTasks.clear();
 
 	resetSpeedCalculation();
@@ -1411,11 +1444,15 @@ void ProgressView::setCompletionSummary(int totalFiles, int successFiles, int fa
 	else if (subTaskIndex >= 0 && subTaskIndex < m_lazyTabInfos.size() && m_lazyMode) {
 		const LazyTabInfo& info = m_lazyTabInfos[subTaskIndex];
 		if (info.totalFileCount > 0) {
-			displayTotalFiles = info.totalFileCount;
-			displaySuccessFiles = info.totalFileCount;
-			displayFailedFiles = 0;
-			displayCopiedBytes = info.totalFileSize;
-			displayTotalBytes = info.totalFileSize;
+			if (totalFiles <= 0 && successFiles <= 0 && failedFiles <= 0
+				&& copiedBytes <= 0 && totalBytes <= 0) {
+				displayTotalFiles = info.totalFileCount;
+				displaySuccessFiles = info.successFileCount;
+				displayFailedFiles = info.failedFileCount;
+				
+				displayCopiedBytes = lazyTabCopiedBytes(info);
+				displayTotalBytes = info.totalFileSize;
+			}
 			if (info.startTime.isValid() && info.endTime.isValid()) {
 				displayStartTime = info.startTime;
 				displayEndTime = info.endTime;
@@ -1426,12 +1463,18 @@ void ProgressView::setCompletionSummary(int totalFiles, int successFiles, int fa
 	else if (subTaskIndex < 0 && m_lazyMode && !m_lazyTabInfos.isEmpty()) {
 		if (copiedBytes <= 0 && totalFiles <= 0) {
 			int lazyTotalFiles = 0;
+			int lazySuccessFiles = 0;
+			int lazyFailedFiles = 0;
 			qint64 lazyTotalSize = 0;
+			qint64 lazyCopiedSize = 0;
 			QDateTime earliestStart, latestEnd;
 			qint64 totalSerialDurationMs = 0;
 			for (const LazyTabInfo& info : m_lazyTabInfos) {
 				lazyTotalFiles += info.totalFileCount;
+				lazySuccessFiles += info.successFileCount;
+				lazyFailedFiles += info.failedFileCount;
 				lazyTotalSize += info.totalFileSize;
+				lazyCopiedSize += lazyTabCopiedBytes(info);
 				if (info.startTime.isValid()) {
 					if (!earliestStart.isValid() || info.startTime < earliestStart)
 						earliestStart = info.startTime;
@@ -1444,9 +1487,10 @@ void ProgressView::setCompletionSummary(int totalFiles, int successFiles, int fa
 			}
 			if (lazyTotalFiles > 0) {
 				displayTotalFiles = lazyTotalFiles;
-				displaySuccessFiles = lazyTotalFiles;
-				displayFailedFiles = 0;
-				displayCopiedBytes = lazyTotalSize;
+				
+				displaySuccessFiles = lazySuccessFiles;
+				displayFailedFiles = lazyFailedFiles;
+				displayCopiedBytes = lazyCopiedSize;
 				displayTotalBytes = lazyTotalSize;
 				if (earliestStart.isValid() && latestEnd.isValid()) {
 					displayStartTime = earliestStart;
@@ -1966,9 +2010,20 @@ void ProgressView::setFileListPageSize(int pageSize)
 		}
 
 		if (m_lazyMode && m_tabWidget) {
+			
+			
+			++m_pageFetchEpoch;
+			m_pendingFetchPages.clear();
+			m_userPinnedTabs.clear();
 			m_loadedTabs.clear();
 			populateLazyPage(currentTab);
 			m_loadedTabs.insert(currentTab);
+		} else if (m_tabWidget) {
+			clearRowSelection();
+			for (int tabIdx = 0; tabIdx < m_subTasks.size() && tabIdx < m_tables.size(); ++tabIdx) {
+				populateCopyTable(m_tables[tabIdx], m_subTasks[tabIdx].copyFiles,
+					m_tabChecksumTypes.value(tabIdx, ChecksumAlgorithm::XXH64), tabIdx);
+			}
 		}
 	}
 }
@@ -1991,6 +2046,13 @@ void ProgressView::onTabChanged(int index)
 		QTimer::singleShot(0, this, [this, currentTable]() {
 			updateCopyTableColumnWidths(currentTable);
 			});
+	}
+
+	if (m_lazyMode && index < m_lazyTabInfos.size() && index != m_currentSubTaskIndex) {
+		
+		
+		m_currentSubTaskIndex = index;
+		updateLazySubTaskSummary(index);
 	}
 
 	if (!m_parallelCopy && !m_lazyMode && !m_subTasks.isEmpty()) {
@@ -2136,6 +2198,7 @@ void ProgressView::goToPage(int tabIndex, int page)
 	clearRowSelection();
 
 	m_currentPages[tabIndex] = page;
+	m_userPinnedTabs.insert(tabIndex);
 
 	if (m_lazyMode) {
 		populateLazyPage(tabIndex);
@@ -2167,6 +2230,15 @@ void ProgressView::autoSwitchPageIfNeeded(int tabIndex, int activeRow, int total
 	int currentPage = m_currentPages.value(tabIndex, 0);
 	int activeRowPage = getPageForRow(activeRow);
 
+	
+	if (m_userPinnedTabs.contains(tabIndex)) {
+		const int totalPages = m_pageSize > 0 ? (totalItems + m_pageSize - 1) / m_pageSize : 1;
+		if (currentPage >= totalPages) {
+			m_currentPages[tabIndex] = activeRowPage;
+			m_userPinnedTabs.remove(tabIndex);
+		}
+		return;
+	}
 
 	if (activeRowPage != currentPage) {
 		m_currentPages[tabIndex] = activeRowPage;

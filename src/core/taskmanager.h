@@ -12,6 +12,7 @@
 #include <QMutex>
 #include <QAtomicInt>
 #include <QFuture>
+#include <QSet>
 #include <QTimer>
 #include <memory>
 #include <functional>
@@ -26,6 +27,7 @@ class DbWriteWorker;
 class TaskManager : public QObject
 {
     Q_OBJECT
+    friend class TestTaskManager;
 
 public:
     explicit TaskManager(QObject *parent = nullptr);
@@ -41,6 +43,10 @@ public:
     void pauseTask(const QString& taskId);
     void resumeTask(const QString& taskId);
     void stopTask(const QString& taskId);
+    
+    void stopTaskAsync(const QString& taskId);
+    
+    bool stopTaskAndWait(const QString& taskId, int timeoutMs = 3000);
     void stopAllTasks();
     
     
@@ -54,17 +60,7 @@ public:
     int getTaskCount() const;
     int getPendingTaskCount() const;
     
-    void prepareShutdown() {
-        
-        
-        stopDbWriteQueue();
-        
-        
-        retryPendingDbSaves();
-        
-        stopZombieCheckTimer();
-        m_shuttingDown.store(true);
-    }
+    void prepareShutdown();
 
     
     bool isProcessing() const;
@@ -106,17 +102,23 @@ signals:
     void mhlSkippedDueToIncompatibleAlgorithm(const QString& algorithmName);
     
     void taskErrorOccurred(const QString& taskId, const QString& errorMsg);
+    
+    void taskStopTimedOut(const QString& taskId);
 
 private slots:
-    void onTaskCompleted(bool success);
+    void onTaskCompleted(Task* task, bool success, quint64 generation);
     void onTaskProgressUpdated(double progress);
-    void onTaskStatusChanged(Task::Status status);
+    void onTaskStatusChanged(Task* task, Task::Status status, quint64 generation);
       
     void checkZombieTasksRuntime();
 
 private:
     void processNextTask();
+    void retryPendingDbSavesAsync();
     std::shared_ptr<Task> findTask(const QString& taskId) const;
+    
+    bool persistTaskStatus(TaskRepository* repository, const QString& taskId,
+                           Task::Status status, const QDateTime& startedAt);
 
       
     void enqueueDbWrite(bool isResultSave, const QString& taskId,
@@ -137,6 +139,7 @@ private:
     
     QList<std::shared_ptr<Task>> m_tasks;
     QHash<QString, int> m_taskIndex;  
+    QSet<QString> m_asyncStoppingTaskIds;
     std::shared_ptr<Task> m_currentTask;
     mutable QMutex m_mutex;
     QAtomicInt m_processing;  
@@ -149,6 +152,9 @@ private:
     QSet<QString> m_pendingDbSaveTaskIds;
 
     
+    QSet<QString> m_failedRestartTaskIds;
+
+    
     
     
     
@@ -156,6 +162,8 @@ private:
 
     
     QTimer* m_zombieCheckTimer = nullptr;
+    QTimer* m_pendingDbRetryTimer = nullptr;
+    QAtomicInt m_pendingDbRetryQueued{0};
 
     
     QThread* m_dbWriteThread = nullptr;

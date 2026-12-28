@@ -25,9 +25,6 @@ protected:
     QRect tabRect(int index) const;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
-
-private:
-    QSet<int> m_hiddenTabs;  
 };
 
 #endif 

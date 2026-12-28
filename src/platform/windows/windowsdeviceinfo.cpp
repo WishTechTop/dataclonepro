@@ -32,11 +32,14 @@ WindowsDeviceInfo WindowsDeviceInfoUtil::getDeviceInfo(const QString& driveLette
     }
     if (drive.length() == 1) {
         drive += ":";
-    } else if (drive.length() > 2) {
+    } else if (drive.length() > 2 && drive[1] == ':') {
         drive = drive.left(2);
     }
-
     info.driveLetter = drive;
+    if (drive.length() != 2 || !drive[0].isLetter() || drive[1] != ':') {
+        qWarning() << "WindowsDeviceInfo: Invalid drive letter" << driveLetter;
+        return info;
+    }
 
     
     QString rootPath = drive + "\\";
@@ -242,11 +245,15 @@ QString WindowsDeviceInfoUtil::getDeviceInstanceId(const QString& driveLetter)
     if (drive.isEmpty()) {
         return QString();
     }
-    if (drive.length() == 1) {
+    if (drive.length() == 1 && drive[0].isLetter()) {
         drive += ":";
+    } else if (drive.length() >= 2 && drive[0].isLetter() && drive[1] == ':') {
+        drive = drive.left(2);
+    } else {
+        return QString();
     }
 
-    QString volumePath = QString("\\\\.\\%1:").arg(drive[0]);
+    QString volumePath = QString("\\\\.\\%1").arg(drive);
     HANDLE hVolume = CreateFileW(
         reinterpret_cast<LPCWSTR>(volumePath.utf16()),
         0,

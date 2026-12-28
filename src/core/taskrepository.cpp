@@ -18,6 +18,7 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <algorithm>
+#include <limits>
 #include <QtConcurrent>
 
 
@@ -50,6 +51,11 @@ static QString escapeLikeWildcards(const QString& input)
 }
 
 
+static int clampedPageEnd(int offset, int limit, int totalCount)
+{
+    return static_cast<int>(qMin<qint64>(qint64(offset) + qint64(limit), qint64(totalCount)));
+}
+
 static constexpr int DB_RETRY_BUDGET_MS = 5000;
 static constexpr int DB_RETRY_DELAY_MS = 200;
 
@@ -77,10 +83,14 @@ public:
     }
 
     
-    bool waitForRetry(const QSqlDatabase& db)
+    bool waitForRetry(const QSqlDatabase& db, bool sleepBeforeRetry)
     {
-        if (!canRetry()) return false;
-        QThread::msleep(DB_RETRY_DELAY_MS);
+        if (sleepBeforeRetry) {
+            if (!canRetry()) return false;
+            QThread::msleep(DB_RETRY_DELAY_MS);
+        } else if (m_elapsed.elapsed() >= DB_RETRY_BUDGET_MS) {
+            return false;
+        }
         const qint64 left = DB_RETRY_BUDGET_MS - m_elapsed.elapsed();
         if (left <= 0 || !db.isValid() || !db.isOpen()) return false;
         if (m_shrunkDbs.isEmpty()) {
@@ -106,6 +116,7 @@ private:
 
 
 static constexpr int MAX_SEARCH_RESULTS = 2000;
+static constexpr int MAX_FILE_SEARCH_RESULTS = 30000;
 
 TaskRepository::TaskRepository(QObject* parent)
     : QObject(parent)
@@ -208,6 +219,19 @@ bool TaskRepository::saveTask(const TaskRecord& record)
         qWarning() << "TaskRepository:" << error;
         emit errorOccurred(error);
         return false;
+    }
+
+    
+    
+    
+    {
+        const QSqlDatabase existing = findDatabaseForTask(record.id);
+        if (existing.isValid() && existing.isOpen()) {
+            const QString error = tr("Task already exists: %1").arg(record.id);
+            qWarning() << "TaskRepository:" << error;
+            emit errorOccurred(error);
+            return false;
+        }
     }
 
     
@@ -400,9 +424,10 @@ bool TaskRepository::saveTask(const TaskRecord& record)
     return true;
 }
 
-TaskRecord TaskRepository::getTaskById(const QString& taskId)
+TaskRecord TaskRepository::getTaskById(const QString& taskId, bool* ok)
 {
     TaskRecord record;
+    if (ok) *ok = false;
     
     
     QSqlDatabase targetDb = findDatabaseForTask(taskId);
@@ -426,8 +451,14 @@ TaskRecord TaskRepository::getTaskById(const QString& taskId)
         )");
         query.bindValue(":id", taskId);
 
-        if (query.exec() && query.next()) {
-            return recordFromQuery(query);
+        if (query.exec()) {
+            if (query.next()) {
+                if (ok) *ok = true;
+                return recordFromQuery(query);
+            }
+        } else {
+            qWarning() << "TaskRepository: Failed to query cached task shard" << targetDb.connectionName()
+                       << ":" << query.lastError().text();
         }
     }
 
@@ -453,8 +484,12 @@ TaskRecord TaskRepository::getTaskById(const QString& taskId)
         databases.append(db.getDatabase());
     }
 
+    bool fallbackQueryOk = true;
     for (QSqlDatabase database : databases) {
-        if (!database.isValid() || !database.isOpen()) continue;
+        if (!database.isValid() || !database.isOpen()) {
+            fallbackQueryOk = false;
+            continue;
+        }
 
         QSqlQuery query(database);
         query.prepare(R"(
@@ -475,12 +510,14 @@ TaskRecord TaskRepository::getTaskById(const QString& taskId)
         query.bindValue(":id", taskId);
 
         if (!query.exec()) {
+            fallbackQueryOk = false;
             qWarning() << "TaskRepository: Failed to query shard" << database.connectionName()
                        << ":" << query.lastError().text();
             continue;
         }
 
         if (query.next()) {
+            if (ok) *ok = true;
             record = recordFromQuery(query);
             
             
@@ -493,12 +530,14 @@ TaskRecord TaskRepository::getTaskById(const QString& taskId)
         }
     }
 
+    if (ok) *ok = fallbackQueryOk && !databases.isEmpty();
     return record;
 }
 
-QList<TaskRecord> TaskRepository::getTasksByIds(const QStringList& taskIds)
+QList<TaskRecord> TaskRepository::getTasksByIds(const QStringList& taskIds, bool* ok)
 {
     QList<TaskRecord> results;
+    if (ok) *ok = true;
     if (taskIds.isEmpty()) return results;
 
     QList<QSqlDatabase> databases = getDatabasesForCurrentThread();
@@ -508,7 +547,10 @@ QList<TaskRecord> TaskRepository::getTasksByIds(const QStringList& taskIds)
     }
     if (databases.isEmpty()) {
         auto& db = DatabaseManager::instance();
-        if (!db.isConnected()) return results;
+        if (!db.isConnected()) {
+            if (ok) *ok = false;
+            return results;
+        }
         databases.append(db.getDatabase());
     }
 
@@ -526,10 +568,13 @@ QList<TaskRecord> TaskRepository::getTasksByIds(const QStringList& taskIds)
         const QString inClause = placeholders.join(",");
 
         for (QSqlDatabase database : databases) {
-            if (!database.isValid() || !database.isOpen()) continue;
+            if (!database.isValid() || !database.isOpen()) {
+                if (ok) *ok = false;
+                continue;
+            }
 
             QSqlQuery query(database);
-            query.prepare(QString(R"(
+            if (!query.prepare(QString(R"(
                 SELECT id, name, source_path, destination_paths,
                        enable_copy_phase, checksum_algorithm,
                        skip_identical_files, keep_source_dir_name,
@@ -543,11 +588,19 @@ QList<TaskRecord> TaskRepository::getTasksByIds(const QStringList& taskIds)
                        has_file_details, priority
                 FROM tasks
                 WHERE id IN (%1)
-            )").arg(inClause));
+            )").arg(inClause))) {
+                qWarning() << "TaskRepository: Failed to prepare task query:" << query.lastError().text();
+                if (ok) *ok = false;
+                continue;
+            }
             for (const QString& id : batch)
                 query.addBindValue(id);
 
-            if (!query.exec()) continue;
+            if (!query.exec()) {
+                qWarning() << "TaskRepository: Failed to query tasks by IDs:" << query.lastError().text();
+                if (ok) *ok = false;
+                continue;
+            }
 
             while (query.next()) {
                 TaskRecord record = recordFromQuery(query);
@@ -816,7 +869,7 @@ QStringList TaskRepository::deserializeStringList(const QString& json) const
 
 
 bool TaskRepository::updateTaskStatus(const QString& taskId, Task::Status status,
-                                      const QDateTime& startedAt)
+                                      const QDateTime& startedAt, bool allowFailedRestart)
 {
     
     
@@ -888,6 +941,10 @@ bool TaskRepository::updateTaskStatus(const QString& taskId, Task::Status status
         startedAt.isValid() ? startedAt.toString(Qt::ISODateWithMs) : nowStr;
 
     
+    
+    
+
+    
     QSqlDatabase targetDb = findDatabaseForTask(taskId);
     
     if (!targetDb.isValid() || !targetDb.isOpen()) {
@@ -937,16 +994,22 @@ bool TaskRepository::updateTaskStatus(const QString& taskId, Task::Status status
             
             
             
+            
             sql = R"(
                 UPDATE tasks
                 SET status = :status,
                     started_at = CASE WHEN status = :pausedStatus THEN started_at
                                       ELSE :started_at END
                 WHERE id = :id
+                  AND (status NOT IN (:completedStatus, :failedStatus)
+                       OR (:allowFailedRestart = 1 AND status = :failedStatus))
             )";
             query.prepare(sql);
             query.bindValue(":status", static_cast<int>(status));
             query.bindValue(":pausedStatus", static_cast<int>(Task::Status::Paused));
+            query.bindValue(":completedStatus", static_cast<int>(Task::Status::Completed));
+            query.bindValue(":failedStatus", static_cast<int>(Task::Status::Failed));
+            query.bindValue(":allowFailedRestart", allowFailedRestart ? 1 : 0);
             query.bindValue(":started_at", startedAtStr);
             query.bindValue(":id", taskId);
         } else if (status == Task::Status::Completed ||
@@ -968,9 +1031,14 @@ bool TaskRepository::updateTaskStatus(const QString& taskId, Task::Status status
                 UPDATE tasks 
                 SET status = :status
                 WHERE id = :id
+                  AND (status NOT IN (:completedStatus, :failedStatus)
+                       OR (:allowFailedRestart = 1 AND status = :failedStatus))
             )";
             query.prepare(sql);
             query.bindValue(":status", static_cast<int>(status));
+            query.bindValue(":completedStatus", static_cast<int>(Task::Status::Completed));
+            query.bindValue(":failedStatus", static_cast<int>(Task::Status::Failed));
+            query.bindValue(":allowFailedRestart", allowFailedRestart ? 1 : 0);
             query.bindValue(":id", taskId);
         }
 
@@ -1013,10 +1081,15 @@ bool TaskRepository::updateTaskStatus(const QString& taskId, Task::Status status
                 started_at = CASE WHEN status = :pausedStatus THEN started_at
                                   ELSE :started_at END
             WHERE id = :id
+              AND (status NOT IN (:completedStatus, :failedStatus)
+                   OR (:allowFailedRestart = 1 AND status = :failedStatus))
         )";
         query.prepare(sql);
         query.bindValue(":status", static_cast<int>(status));
         query.bindValue(":pausedStatus", static_cast<int>(Task::Status::Paused));
+        query.bindValue(":completedStatus", static_cast<int>(Task::Status::Completed));
+        query.bindValue(":failedStatus", static_cast<int>(Task::Status::Failed));
+        query.bindValue(":allowFailedRestart", allowFailedRestart ? 1 : 0);
         query.bindValue(":started_at", startedAtStr);
         query.bindValue(":id", taskId);
     } else if (status == Task::Status::Completed ||
@@ -1035,9 +1108,14 @@ bool TaskRepository::updateTaskStatus(const QString& taskId, Task::Status status
             UPDATE tasks 
             SET status = :status
             WHERE id = :id
+              AND (status NOT IN (:completedStatus, :failedStatus)
+                   OR (:allowFailedRestart = 1 AND status = :failedStatus))
         )";
         query.prepare(sql);
         query.bindValue(":status", static_cast<int>(status));
+        query.bindValue(":completedStatus", static_cast<int>(Task::Status::Completed));
+        query.bindValue(":failedStatus", static_cast<int>(Task::Status::Failed));
+        query.bindValue(":allowFailedRestart", allowFailedRestart ? 1 : 0);
         query.bindValue(":id", taskId);
     }
 
@@ -1376,38 +1454,47 @@ bool TaskRepository::softDeleteTask(const QString& taskId)
     QString nowStr = now.toString(Qt::ISODateWithMs);
 
     
-    QSqlDatabase targetDb = findDatabaseForTask(taskId);
     
-    if (targetDb.isValid() && targetDb.isOpen()) {
-        TransactionGuard guard(targetDb);
-        if (!guard.isActive()) {
-            QString error = tr("Failed to begin transaction");
-            qWarning() << "TaskRepository:" << error;
-            emit errorOccurred(error);
-            return false;
-        }
+    bool updatedAnywhere = false;
 
-        QSqlQuery query(targetDb);
+    
+    const auto softDeleteOn = [&](QSqlDatabase& database) -> bool {
+        if (!database.isValid() || !database.isOpen()) return false;
+
+        TransactionGuard guard(database);
+        if (!guard.isActive()) return false;
+
+        QSqlQuery query(database);
         query.prepare(R"(
-            UPDATE tasks 
+            UPDATE tasks
             SET is_deleted = 1, deleted_at = :deleted_at
             WHERE id = :id
         )");
         query.bindValue(":deleted_at", nowStr);
         query.bindValue(":id", taskId);
 
-        if (query.exec() && query.numRowsAffected() > 0) {
-            if (!guard.commit()) {
-                QString error = tr("Failed to commit transaction");
-                qWarning() << "TaskRepository:" << error;
-                emit errorOccurred(error);
-                return false;
-            }
-            qDebug() << "TaskRepository: Task soft deleted:" << taskId << "at" << nowStr;
-            emit taskDeleted(taskId);
-            return true;
+        if (!query.exec() || query.numRowsAffected() == 0) {
+            return false;
         }
-    }
+
+        if (!guard.commit()) {
+            QString error = tr("Failed to commit transaction");
+            qWarning() << "TaskRepository:" << error;
+            emit errorOccurred(error);
+            return false;
+        }
+
+        if (QThread::currentThread() == QCoreApplication::instance()->thread()) {
+            QMutexLocker locker(&m_cacheMutex);
+            m_taskShardCache.insert(taskId, database.connectionName());
+            m_taskShardPathCache.insert(taskId, database.databaseName());
+        }
+        return true;
+    };
+
+    
+    QSqlDatabase targetDb = findDatabaseForTask(taskId);
+    updatedAnywhere = softDeleteOn(targetDb) || updatedAnywhere;
 
     
     
@@ -1435,40 +1522,13 @@ bool TaskRepository::softDeleteTask(const QString& taskId)
     }
 
     for (QSqlDatabase database : databases) {
-        if (!database.isValid() || !database.isOpen()) continue;
+        updatedAnywhere = softDeleteOn(database) || updatedAnywhere;
+    }
 
-        TransactionGuard guard(database);
-        if (!guard.isActive()) continue;
-
-        QSqlQuery query(database);
-        query.prepare(R"(
-            UPDATE tasks 
-            SET is_deleted = 1, deleted_at = :deleted_at
-            WHERE id = :id
-        )");
-        query.bindValue(":deleted_at", nowStr);
-        query.bindValue(":id", taskId);
-
-        if (!query.exec()) {
-            continue;
-        }
-
-        if (query.numRowsAffected() > 0) {
-            if (!guard.commit()) {
-                QString error = tr("Failed to commit transaction");
-                qWarning() << "TaskRepository:" << error;
-                emit errorOccurred(error);
-                return false;
-            }
-            if (QThread::currentThread() == QCoreApplication::instance()->thread()) {
-                QMutexLocker locker(&m_cacheMutex);
-                m_taskShardCache.insert(taskId, database.connectionName());
-                m_taskShardPathCache.insert(taskId, database.databaseName());
-            }
-            qDebug() << "TaskRepository: Task soft deleted:" << taskId << "at" << nowStr;
-            emit taskDeleted(taskId);
-            return true;
-        }
+    if (updatedAnywhere) {
+        qDebug() << "TaskRepository: Task soft deleted:" << taskId << "at" << nowStr;
+        emit taskDeleted(taskId);
+        return true;
     }
 
     QString error = tr("Task not found in any shard: %1").arg(taskId);
@@ -1551,10 +1611,12 @@ bool TaskRepository::hardDeleteTask(const QString& taskId)
     };
 
     
+    
+    bool deletedAnywhere = false;
+
+    
     QSqlDatabase targetDb = findDatabaseForTask(taskId);
-    if (deleteFromDatabase(targetDb)) {
-        return true;
-    }
+    deletedAnywhere = deleteFromDatabase(targetDb) || deletedAnywhere;
 
     
     
@@ -1575,22 +1637,20 @@ bool TaskRepository::hardDeleteTask(const QString& taskId)
                 return false;
             }
             QSqlDatabase baseDb = db.getDatabase();
-            if (deleteFromDatabase(baseDb)) {
-                return true;
-            }
+            deletedAnywhere = deleteFromDatabase(baseDb) || deletedAnywhere;
         } else {
             for (QSqlDatabase database : threadDbs) {
-                if (deleteFromDatabase(database)) {
-                    return true;
-                }
+                deletedAnywhere = deleteFromDatabase(database) || deletedAnywhere;
             }
         }
     } else {
         for (QSqlDatabase database : databases) {
-            if (deleteFromDatabase(database)) {
-                return true;
-            }
+            deletedAnywhere = deleteFromDatabase(database) || deletedAnywhere;
         }
+    }
+
+    if (deletedAnywhere) {
+        return true;
     }
 
     QString error = tr("Task not found in any shard: %1").arg(taskId);
@@ -1670,28 +1730,83 @@ int TaskRepository::hardDeleteTasks(const QStringList& taskIds)
     
     
     
+    
+    
+    QSet<QString> shardsWithTargets;
+    {
+        const QStringList idList(taskIds.begin(), taskIds.end());
+        for (const QSqlDatabase& database : databases) {
+            if (!database.isValid() || !database.isOpen()) continue;
+            bool foundAny = false;
+            for (int s = 0; s < idList.size() && !foundAny; s += 500) {
+                const QStringList batch = idList.mid(s, 500);
+                QStringList ph;
+                for (int i = 0; i < batch.size(); ++i) ph << QStringLiteral("?");
+                QSqlQuery q(database);
+                q.prepare(QStringLiteral("SELECT 1 FROM tasks WHERE id IN (%1) LIMIT 1").arg(ph.join(QStringLiteral(","))));
+                for (const QString& id : batch) q.addBindValue(id);
+                if (q.exec() && q.next()) foundAny = true;
+            }
+            if (foundAny) shardsWithTargets.insert(database.databaseName());
+        }
+    }
+
     for (QSqlDatabase& database : databases) {
+        if (!shardsWithTargets.contains(database.databaseName())) continue;
         if (!database.isValid() || !database.isOpen()) {
             qWarning() << "TaskRepository: hardDeleteTasks aborted - shard connection invalid:"
                        << database.databaseName();
             return 0;
         }
         
-        if (!database.transaction()) {
-            qWarning() << "TaskRepository: hardDeleteTasks aborted - shard not writable:"
-                       << database.databaseName() << database.lastError().text();
-            return 0;
+        
+        
+        {
+            QSqlQuery writeProbe(database);
+            if (!writeProbe.exec("BEGIN IMMEDIATE")) {
+                qWarning() << "TaskRepository: hardDeleteTasks aborted - shard not writable:"
+                           << database.databaseName() << writeProbe.lastError().text();
+                return 0;
+            }
+            if (!writeProbe.exec("ROLLBACK")) {
+                qWarning() << "TaskRepository: hardDeleteTasks failed to end write probe:"
+                           << database.databaseName() << writeProbe.lastError().text();
+                database.rollback();
+            }
         }
-        database.rollback();
     }
 
     
     constexpr int BATCH_SIZE = 500;
     int totalDeleted = 0;
     QSet<QString> remainingIds(taskIds.begin(), taskIds.end());
+    QSet<QString> encounteredIds;
+    
+    
+    
+    
+    bool allShardsProbed = true;
+    {
+        QSet<QString> probedPaths;
+        for (const QSqlDatabase& database : databases) {
+            if (database.isValid() && database.isOpen()) {
+                probedPaths.insert(ShardManager::normalizePath(database.databaseName()));
+            }
+        }
+        for (const ShardManager::ShardInfo& shard : ShardManager::instance().getAllShardInfo()) {
+            if (!probedPaths.contains(ShardManager::normalizePath(shard.filePath))) {
+                allShardsProbed = false;
+                break;
+            }
+        }
+    }
 
     for (QSqlDatabase database : databases) {
-        if (!database.isValid() || !database.isOpen()) continue;
+        if (!database.isValid() || !database.isOpen()) {
+            allShardsProbed = false;
+            continue;
+        }
+        if (!shardsWithTargets.contains(database.databaseName())) continue;
         if (remainingIds.isEmpty()) break;
 
         QStringList remainingList(remainingIds.begin(), remainingIds.end());
@@ -1717,15 +1832,22 @@ int TaskRepository::hardDeleteTasks(const QStringList& taskIds)
 
             
             QSqlQuery probe(database);
-            probe.prepare(QString("SELECT COUNT(*) FROM tasks WHERE id IN (%1)").arg(inClause));
+            probe.prepare(QString("SELECT id FROM tasks WHERE id IN (%1)").arg(inClause));
             for (const QString& id : batchIds)
                 probe.addBindValue(id);
             if (!probe.exec()) {
                 qWarning() << "TaskRepository: hardDeleteTasks probe failed on shard"
                            << database.databaseName() << ":" << probe.lastError().text();
+                allShardsProbed = false;
                 continue;
             }
-            if (!probe.next() || probe.value(0).toInt() == 0)
+            QSet<QString> presentIds;
+            while (probe.next()) {
+                const QString id = probe.value(0).toString();
+                presentIds.insert(id);
+                encounteredIds.insert(id);
+            }
+            if (presentIds.isEmpty())
                 continue;
 
             bool txStarted = false;
@@ -1746,6 +1868,7 @@ int TaskRepository::hardDeleteTasks(const QStringList& taskIds)
                 qWarning() << "TaskRepository: hardDeleteTasks failed to begin transaction after"
                            << MAX_TX_RETRIES << "retries on shard:" << database.databaseName()
                            << database.lastError().text();
+                allShardsProbed = false;
                 continue;
             }
 
@@ -1774,15 +1897,12 @@ int TaskRepository::hardDeleteTasks(const QStringList& taskIds)
                 }
             }
 
-            int affected = 0;
             if (deleteOk) {
                 QSqlQuery delTask(database);
                 delTask.prepare(QString("DELETE FROM tasks WHERE id IN (%1)").arg(inClause));
                 for (const QString& id : batchIds)
                     delTask.addBindValue(id);
-                if (delTask.exec()) {
-                    affected = delTask.numRowsAffected();
-                } else {
+                if (!delTask.exec()) {
                     qWarning() << "TaskRepository: hardDeleteTasks failed to delete tasks:"
                                << delTask.lastError().text();
                     deleteOk = false;
@@ -1795,37 +1915,8 @@ int TaskRepository::hardDeleteTasks(const QStringList& taskIds)
             }
 
             if (database.commit()) {
-                totalDeleted += affected;
                 
                 
-                
-                if (affected == batchIds.size()) {
-                    for (const QString& id : batchIds) {
-                        remainingIds.remove(id);
-                    }
-                } else {
-                    
-                    QSqlQuery verifyQuery(database);
-                    verifyQuery.prepare(QString("SELECT id FROM tasks WHERE id IN (%1)").arg(inClause));
-                    for (const QString& id : batchIds) {
-                        verifyQuery.addBindValue(id);
-                    }
-                    if (verifyQuery.exec()) {
-                        QSet<QString> stillExisting;
-                        while (verifyQuery.next()) {
-                            stillExisting.insert(verifyQuery.value(0).toString());
-                        }
-                        for (const QString& id : batchIds) {
-                            if (!stillExisting.contains(id)) {
-                                remainingIds.remove(id);
-                            }
-                        }
-                    } else {
-                        qWarning() << "TaskRepository: Failed to verify hard-deleted tasks in shard"
-                                   << database.connectionName() << ":" << verifyQuery.lastError().text();
-                        
-                    }
-                }
             } else {
                 qWarning() << "TaskRepository: Failed to commit hardDeleteTasks batch:"
                            << database.lastError().text();
@@ -1834,14 +1925,50 @@ int TaskRepository::hardDeleteTasks(const QStringList& taskIds)
         }
     }
 
+    
+    remainingIds.clear();
+    const QStringList verifyIds = QSet<QString>(taskIds.begin(), taskIds.end()).values();
+    for (QSqlDatabase database : databases) {
+        if (!database.isValid() || !database.isOpen()) continue;
+        for (int batchStart = 0; batchStart < verifyIds.size(); batchStart += BATCH_SIZE) {
+            const QStringList batchIds = verifyIds.mid(batchStart, BATCH_SIZE);
+            QStringList placeholders;
+            placeholders.reserve(batchIds.size());
+            for (int i = 0; i < batchIds.size(); ++i) placeholders << QStringLiteral("?");
+            QSqlQuery verify(database);
+            verify.prepare(QStringLiteral("SELECT id FROM tasks WHERE id IN (%1)").arg(placeholders.join(QStringLiteral(","))));
+            for (const QString& id : batchIds) verify.addBindValue(id);
+            if (!verify.exec()) {
+                qWarning() << "TaskRepository: failed to verify hardDeleteTasks on"
+                           << database.databaseName() << ":" << verify.lastError().text();
+                for (const QString& id : batchIds) remainingIds.insert(id);
+                continue;
+            }
+            while (verify.next()) remainingIds.insert(verify.value(0).toString());
+        }
+    }
+
+    
+    
+    
+    
+    const QSet<QString> requestedIds(taskIds.begin(), taskIds.end());
+    for (const QString& id : requestedIds) {
+        if (!encounteredIds.contains(id)) {
+            if (!allShardsProbed) remainingIds.insert(id);
+            continue;
+        }
+        if (!remainingIds.contains(id)) ++totalDeleted;
+    }
+
     if (!remainingIds.isEmpty()) {
         
         
         qWarning() << "TaskRepository: hardDeleteTasks - PARTIAL completion: failed to delete"
-                   << remainingIds.size() << "of" << taskIds.size() << "tasks across all shards";
+                   << remainingIds.size() << "of" << requestedIds.size() << "tasks across all shards";
         emit errorOccurred(tr("Only %1 of %2 tasks were permanently removed; "
                              "please retry to remove the remaining tasks")
-                               .arg(totalDeleted).arg(taskIds.size()));
+                               .arg(totalDeleted).arg(requestedIds.size()));
     }
 
     
@@ -1886,7 +2013,11 @@ QStringList TaskRepository::archiveTasks(const QStringList& taskIds)
 
     QString now = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
     int archivedCount = 0;
-    QSet<QString> remainingIds(taskIds.begin(), taskIds.end());
+    
+    
+    const QSet<QString> requestedIdSet(taskIds.begin(), taskIds.end());
+    const QStringList requestedIds(requestedIdSet.begin(), requestedIdSet.end());
+    QSet<QString> archivedIdSet;
 
     constexpr int MAX_RETRIES = 10;
     DbRetryBudget budget;
@@ -1894,21 +2025,9 @@ QStringList TaskRepository::archiveTasks(const QStringList& taskIds)
     constexpr int BATCH_SIZE = 500;
 
     for (QSqlDatabase database : databases) {
-        if (remainingIds.isEmpty()) break;
-
-        QStringList remainingList(remainingIds.begin(), remainingIds.end());
-
-        for (int batchStart = 0; batchStart < remainingList.size(); batchStart += BATCH_SIZE) {
-            if (remainingIds.isEmpty()) break;
-            int batchEnd = qMin(batchStart + BATCH_SIZE, remainingList.size());
-            QStringList batchIds = remainingList.mid(batchStart, batchEnd - batchStart);
-
-            
-            batchIds.erase(
-                std::remove_if(batchIds.begin(), batchIds.end(),
-                    [&remainingIds](const QString& id) { return !remainingIds.contains(id); }),
-                batchIds.end());
-            if (batchIds.isEmpty()) continue;
+        for (int batchStart = 0; batchStart < requestedIds.size(); batchStart += BATCH_SIZE) {
+            int batchEnd = qMin(batchStart + BATCH_SIZE, requestedIds.size());
+            QStringList batchIds = requestedIds.mid(batchStart, batchEnd - batchStart);
 
             QStringList placeholders;
             placeholders.reserve(batchIds.size());
@@ -1920,7 +2039,7 @@ QStringList TaskRepository::archiveTasks(const QStringList& taskIds)
             
             bool batchOk = false;
             for (int retry = 0; retry < MAX_RETRIES && !batchOk; ++retry) {
-                if (retry > 0 && !budget.waitForRetry(database)) break;
+                if (!budget.waitForRetry(database, retry > 0)) break;
 
                 if (!database.transaction()) {
                     QString errText = database.lastError().text();
@@ -1945,13 +2064,9 @@ QStringList TaskRepository::archiveTasks(const QStringList& taskIds)
                     if (database.commit()) {
                         archivedCount += affected;
                         
-                        
-                        
-                        
                         if (affected == batchIds.size()) {
-                            
                             for (const QString& id : batchIds) {
-                                remainingIds.remove(id);
+                                archivedIdSet.insert(id);
                             }
                         } else {
                             
@@ -1962,13 +2077,11 @@ QStringList TaskRepository::archiveTasks(const QStringList& taskIds)
                             }
                             if (verifyQuery.exec()) {
                                 while (verifyQuery.next()) {
-                                    remainingIds.remove(verifyQuery.value(0).toString());
+                                    archivedIdSet.insert(verifyQuery.value(0).toString());
                                 }
                             } else {
-                                
                                 qWarning() << "TaskRepository: Failed to verify archived tasks in shard"
                                            << database.connectionName() << ":" << verifyQuery.lastError().text();
-                                
                             }
                         }
                         batchOk = true;
@@ -1994,11 +2107,7 @@ QStringList TaskRepository::archiveTasks(const QStringList& taskIds)
 
     qDebug() << "TaskRepository: Archived" << archivedCount << "of" << taskIds.size() << "tasks";
 
-    QStringList archivedIds;
-    QSet<QString> requestedIds(taskIds.begin(), taskIds.end());
-    for (const QString& id : requestedIds - remainingIds) {
-        archivedIds.append(id);
-    }
+    QStringList archivedIds(archivedIdSet.begin(), archivedIdSet.end());
     return archivedIds;
 }
 
@@ -2025,9 +2134,15 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
     }
 
     QString now = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
-    int movedCount = 0;
-    const int totalToFind = taskIds.size();
-    QSet<QString> remainingIds(taskIds.begin(), taskIds.end());
+    
+    
+    
+    const QSet<QString> requestedIdSet(taskIds.begin(), taskIds.end());
+    const QStringList requestedIds(requestedIdSet.begin(), requestedIdSet.end());
+    const int totalToFind = requestedIds.size();
+    
+    QSet<QString> remainingIds = requestedIdSet;
+    QSet<QString> movedIdSet;
     QStringList errorDetails;
 
     constexpr int MAX_RETRIES = 3;
@@ -2038,21 +2153,10 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
 
     for (QSqlDatabase database : databases) {
         if (!database.isValid() || !database.isOpen()) continue;
-        if (remainingIds.isEmpty()) break;
 
-        QStringList remainingList(remainingIds.begin(), remainingIds.end());
-
-        for (int batchStart = 0; batchStart < remainingList.size(); batchStart += BATCH_SIZE) {
-            if (remainingIds.isEmpty()) break;
-            int batchEnd = qMin(batchStart + BATCH_SIZE, remainingList.size());
-            QStringList batchIds = remainingList.mid(batchStart, batchEnd - batchStart);
-
-            
-            batchIds.erase(
-                std::remove_if(batchIds.begin(), batchIds.end(),
-                    [&remainingIds](const QString& id) { return !remainingIds.contains(id); }),
-                batchIds.end());
-            if (batchIds.isEmpty()) continue;
+        for (int batchStart = 0; batchStart < requestedIds.size(); batchStart += BATCH_SIZE) {
+            int batchEnd = qMin(batchStart + BATCH_SIZE, requestedIds.size());
+            QStringList batchIds = requestedIds.mid(batchStart, batchEnd - batchStart);
 
             QStringList placeholders;
             placeholders.reserve(batchIds.size());
@@ -2070,7 +2174,7 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
             }
             bool probeOk = false;
             for (int probeRetry = 0; probeRetry < MAX_RETRIES && !probeOk; ++probeRetry) {
-                if (probeRetry > 0 && !budget.waitForRetry(database)) break;
+                if (!budget.waitForRetry(database, probeRetry > 0)) break;
                 if (probe.exec()) {
                     probeOk = true;
                 } else {
@@ -2097,7 +2201,7 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
             
             bool batchOk = false;
             for (int retry = 0; retry < MAX_RETRIES && !batchOk; ++retry) {
-                if (retry > 0 && !budget.waitForRetry(database)) break;
+                if (!budget.waitForRetry(database, retry > 0)) break;
 
                 if (!database.transaction()) {
                     QString errText = database.lastError().text();
@@ -2132,11 +2236,10 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
                 if (query.exec()) {
                     int affected = query.numRowsAffected();
                     if (database.commit()) {
-                        movedCount += affected;
-                        
                         if (affected == batchIds.size()) {
                             for (const QString& id : batchIds) {
                                 remainingIds.remove(id);
+                                movedIdSet.insert(id);
                             }
                         } else {
                             QSqlQuery verifyQuery(database);
@@ -2146,12 +2249,13 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
                             }
                             if (verifyQuery.exec()) {
                                 while (verifyQuery.next()) {
-                                    remainingIds.remove(verifyQuery.value(0).toString());
+                                    const QString id = verifyQuery.value(0).toString();
+                                    remainingIds.remove(id);
+                                    movedIdSet.insert(id);
                                 }
                             } else {
                                 qWarning() << "TaskRepository: Failed to verify moved tasks in shard"
                                            << database.connectionName() << ":" << verifyQuery.lastError().text();
-                                
                             }
                         }
                         batchOk = true;
@@ -2195,8 +2299,6 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
                 }
             }
         }
-
-        if (movedCount >= totalToFind) break;
     }
 
     
@@ -2217,8 +2319,8 @@ int TaskRepository::moveTasksToArchive(const QStringList& taskIds, QString* outE
         *outError = tr("Operation completed with warnings: %1").arg(QStringList(uniqueErrors.begin(), uniqueErrors.end()).join("; "));
     }
 
-    qDebug() << "TaskRepository: Moved" << movedCount << "of" << totalToFind << "tasks to archive";
-    return movedCount;
+    qDebug() << "TaskRepository: Moved" << movedIdSet.size() << "of" << totalToFind << "tasks to archive";
+    return static_cast<int>(movedIdSet.size());
 }
 
 int TaskRepository::restoreTasksFromArchive(const QStringList& taskIds, QStringList* outRestoredIds)
@@ -2240,10 +2342,13 @@ int TaskRepository::restoreTasksFromArchive(const QStringList& taskIds, QStringL
         databases.append(db.getDatabase());
     }
 
-    int restoredCount = 0;
-    const int totalToFind = taskIds.size();
-    QSet<QString> remainingIds(taskIds.begin(), taskIds.end());
-    QStringList restoredIds;
+    
+    
+    
+    const QSet<QString> requestedIdSet(taskIds.begin(), taskIds.end());
+    const QStringList requestedIds(requestedIdSet.begin(), requestedIdSet.end());
+    const int totalToFind = requestedIds.size();
+    QSet<QString> restoredIdSet;
 
     constexpr int MAX_RETRIES = 3;
     DbRetryBudget budget;
@@ -2251,21 +2356,10 @@ int TaskRepository::restoreTasksFromArchive(const QStringList& taskIds, QStringL
 
     for (QSqlDatabase database : databases) {
         if (!database.isValid() || !database.isOpen()) continue;
-        if (remainingIds.isEmpty()) break;
 
-        QStringList remainingList(remainingIds.begin(), remainingIds.end());
-
-        for (int batchStart = 0; batchStart < remainingList.size(); batchStart += BATCH_SIZE) {
-            if (remainingIds.isEmpty()) break;
-            int batchEnd = qMin(batchStart + BATCH_SIZE, remainingList.size());
-            QStringList batchIds = remainingList.mid(batchStart, batchEnd - batchStart);
-
-            
-            batchIds.erase(
-                std::remove_if(batchIds.begin(), batchIds.end(),
-                    [&remainingIds](const QString& id) { return !remainingIds.contains(id); }),
-                batchIds.end());
-            if (batchIds.isEmpty()) continue;
+        for (int batchStart = 0; batchStart < requestedIds.size(); batchStart += BATCH_SIZE) {
+            int batchEnd = qMin(batchStart + BATCH_SIZE, requestedIds.size());
+            QStringList batchIds = requestedIds.mid(batchStart, batchEnd - batchStart);
 
             QStringList placeholders;
             placeholders.reserve(batchIds.size());
@@ -2302,7 +2396,7 @@ int TaskRepository::restoreTasksFromArchive(const QStringList& taskIds, QStringL
             
             bool batchOk = false;
             for (int retry = 0; retry < MAX_RETRIES && !batchOk; ++retry) {
-                if (retry > 0 && !budget.waitForRetry(database)) break;
+                if (!budget.waitForRetry(database, retry > 0)) break;
 
                 if (!database.transaction()) {
                     QString errText = database.lastError().text();
@@ -2355,10 +2449,9 @@ int TaskRepository::restoreTasksFromArchive(const QStringList& taskIds, QStringL
                                 }
                             }
                         }
-                        restoredCount += verifiedIds.size();
                         for (const QString& id : existingIds) {
                             if (!verifiedIds.contains(id)) continue;
-                            remainingIds.remove(id);
+                            restoredIdSet.insert(id);
                             if (outRestoredIds && !outRestoredIds->contains(id)) {
                                 outRestoredIds->append(id);
                             }
@@ -2382,10 +2475,9 @@ int TaskRepository::restoreTasksFromArchive(const QStringList& taskIds, QStringL
                 }
             }
         }
-
-        if (restoredCount >= totalToFind) break;
     }
 
+    const int restoredCount = static_cast<int>(restoredIdSet.size());
     qDebug() << "TaskRepository: Restored" << restoredCount << "of" << totalToFind << "tasks from archive";
     return restoredCount;
 }
@@ -2395,9 +2487,18 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
     if (taskIds.isEmpty()) return 0;
 
     QString now = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
-    int deletedCount = 0;
-    const int totalToFind = taskIds.size();
-    QSet<QString> remainingIds(taskIds.begin(), taskIds.end());
+    
+    
+    
+    const QSet<QString> requestedIdSet(taskIds.begin(), taskIds.end());
+    const QStringList requestedIds(requestedIdSet.begin(), requestedIdSet.end());
+    const int totalToFind = requestedIds.size();
+    QSet<QString> deletedIdSet;
+    
+    QSet<QString> remainingIds = requestedIdSet;
+    
+    
+    QSet<QString> incompleteIds;
     QStringList errorDetails;  
 
     constexpr int MAX_RETRIES = 10;
@@ -2450,7 +2551,7 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
             
             bool batchOk = false;
             for (int retry = 0; retry < MAX_RETRIES && !batchOk; ++retry) {
-                if (retry > 0 && !budget.waitForRetry(targetDb)) break;
+                if (!budget.waitForRetry(targetDb, retry > 0)) break;
 
                 if (!targetDb.transaction()) {
                     QString errText = targetDb.lastError().text();
@@ -2485,11 +2586,11 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
                 if (query.exec()) {
                     int affected = query.numRowsAffected();
                     if (targetDb.commit()) {
-                        deletedCount += affected;
                         
                         if (affected == batchIds.size()) {
                             for (const QString& id : batchIds) {
                                 remainingIds.remove(id);
+                                deletedIdSet.insert(id);
                             }
                         } else {
                             QSqlQuery verifyQuery(targetDb);
@@ -2499,7 +2600,9 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
                             }
                             if (verifyQuery.exec()) {
                                 while (verifyQuery.next()) {
-                                    remainingIds.remove(verifyQuery.value(0).toString());
+                                    const QString id = verifyQuery.value(0).toString();
+                                    remainingIds.remove(id);
+                                    deletedIdSet.insert(id);
                                 }
                             } else {
                                 qWarning() << "TaskRepository: Failed to verify soft-deleted tasks (stage 1) in shard"
@@ -2551,7 +2654,10 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
     }
 
     
-    if (!remainingIds.isEmpty()) {
+    
+    
+    
+    if (!requestedIds.isEmpty()) {
         
         
         QList<QSqlDatabase> allDatabases;
@@ -2572,24 +2678,15 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
             }
         }
 
-        QStringList remainingList(remainingIds.begin(), remainingIds.end());
+        const QStringList& remainingList = requestedIds;
         constexpr int BATCH_SIZE = 500;
 
         for (QSqlDatabase database : allDatabases) {
             if (!database.isValid() || !database.isOpen()) continue;
-            if (remainingIds.isEmpty()) break;
 
             for (int batchStart = 0; batchStart < remainingList.size(); batchStart += BATCH_SIZE) {
-                if (remainingIds.isEmpty()) break;
                 int batchEnd = qMin(batchStart + BATCH_SIZE, remainingList.size());
                 QStringList batchIds = remainingList.mid(batchStart, batchEnd - batchStart);
-
-                
-                batchIds.erase(
-                    std::remove_if(batchIds.begin(), batchIds.end(),
-                        [&remainingIds](const QString& id) { return !remainingIds.contains(id); }),
-                    batchIds.end());
-                if (batchIds.isEmpty()) continue;
 
                 QStringList placeholders;
                 placeholders.reserve(batchIds.size());
@@ -2600,17 +2697,18 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
 
                 QSqlQuery probe(database);
                 probe.prepare(QString(
-                    "SELECT COUNT(*) FROM tasks WHERE id IN (%1) AND is_deleted = 0").arg(inClause));
+                    "SELECT id FROM tasks WHERE id IN (%1) AND is_deleted = 0").arg(inClause));
                 for (const QString& id : batchIds) {
                     probe.addBindValue(id);
                 }
                 bool probeOk = false;
+                QString probeErr;
                 for (int probeRetry = 0; probeRetry < MAX_RETRIES && !probeOk; ++probeRetry) {
-                    if (probeRetry > 0 && !budget.waitForRetry(database)) break;
+                    if (!budget.waitForRetry(database, probeRetry > 0)) break;
                     if (probe.exec()) {
                         probeOk = true;
                     } else {
-                        QString probeErr = probe.lastError().text();
+                        probeErr = probe.lastError().text();
                         bool probeLocked = probeErr.contains("locked", Qt::CaseInsensitive) ||
                                            probeErr.contains("busy", Qt::CaseInsensitive);
                         if (probeLocked && probeRetry < MAX_RETRIES - 1 && budget.canRetry()) {
@@ -2622,18 +2720,32 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
                                    << database.databaseName() << ":" << probeErr;
                         if (probeLocked) {
                             errorDetails << tr("Database is busy, please retry later");
+                        } else {
+                            errorDetails << tr("Database execution failed: %1").arg(probeErr);
                         }
                     }
                 }
-                if (!probeOk) continue;
-                if (!probe.next() || probe.value(0).toInt() == 0) {
+                if (!probeOk) {
+                    for (const QString& id : batchIds) incompleteIds.insert(id);
                     continue;
                 }
+                QStringList pendingIds;
+                while (probe.next()) {
+                    pendingIds.append(probe.value(0).toString());
+                }
+                if (pendingIds.isEmpty()) {
+                    continue;
+                }
+
+                QStringList pendingPlaceholders;
+                pendingPlaceholders.reserve(pendingIds.size());
+                for (int i = 0; i < pendingIds.size(); ++i) pendingPlaceholders << "?";
+                const QString pendingInClause = pendingPlaceholders.join(",");
 
                 
                 bool batchOk = false;
                 for (int retry = 0; retry < MAX_RETRIES && !batchOk; ++retry) {
-                    if (retry > 0 && !budget.waitForRetry(database)) break;
+                    if (!budget.waitForRetry(database, retry > 0)) break;
 
                     if (!database.transaction()) {
                         QString errText = database.lastError().text();
@@ -2659,35 +2771,41 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
                         UPDATE tasks
                         SET is_deleted = 1, deleted_at = ?
                         WHERE id IN (%1) AND is_deleted = 0
-                    )").arg(inClause));
+                    )").arg(pendingInClause));
                     query.addBindValue(now);
-                    for (const QString& id : batchIds) {
+                    for (const QString& id : pendingIds) {
                         query.addBindValue(id);
                     }
 
                     if (query.exec()) {
                         int affected = query.numRowsAffected();
                         if (database.commit()) {
-                            deletedCount += affected;
                             
-                            if (affected == batchIds.size()) {
-                                for (const QString& id : batchIds) {
-                                    remainingIds.remove(id);
+                            if (affected == pendingIds.size()) {
+                                for (const QString& id : pendingIds) {
+                                    deletedIdSet.insert(id);
                                 }
                             } else {
                                 QSqlQuery verifyQuery(database);
-                                verifyQuery.prepare(QString("SELECT id FROM tasks WHERE id IN (%1) AND is_deleted = 1").arg(inClause));
-                                for (const QString& id : batchIds) {
+                                verifyQuery.prepare(QString("SELECT id FROM tasks WHERE id IN (%1) AND is_deleted = 1").arg(pendingInClause));
+                                for (const QString& id : pendingIds) {
                                     verifyQuery.addBindValue(id);
                                 }
                                 if (verifyQuery.exec()) {
+                                    QSet<QString> verifiedIds;
                                     while (verifyQuery.next()) {
-                                        remainingIds.remove(verifyQuery.value(0).toString());
+                                        verifiedIds.insert(verifyQuery.value(0).toString());
+                                    }
+                                    for (const QString& id : pendingIds) {
+                                        if (verifiedIds.contains(id)) deletedIdSet.insert(id);
+                                        else incompleteIds.insert(id);
                                     }
                                 } else {
                                     qWarning() << "TaskRepository: Failed to verify soft-deleted tasks (stage 2) in shard"
                                                << database.connectionName() << ":" << verifyQuery.lastError().text();
                                     
+                                    for (const QString& id : pendingIds) incompleteIds.insert(id);
+                                    errorDetails << tr("Failed to verify soft-deleted tasks: %1").arg(verifyQuery.lastError().text());
                                 }
                             }
                             batchOk = true;
@@ -2730,8 +2848,26 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
                         break;
                     }
                 }
+                if (!batchOk) {
+                    
+                    for (const QString& id : pendingIds) incompleteIds.insert(id);
+                }
             }
         }
+    }
+
+    
+    for (const QString& id : incompleteIds) {
+        deletedIdSet.remove(id);
+        remainingIds.insert(id);
+    }
+    
+    
+    for (const QString& id : deletedIdSet) {
+        remainingIds.remove(id);
+    }
+    if (!incompleteIds.isEmpty() && errorDetails.isEmpty()) {
+        errorDetails << tr("Some task copies could not be soft-deleted in all database shards");
     }
 
     
@@ -2757,6 +2893,7 @@ int TaskRepository::softDeleteTasks(const QStringList& taskIds, QString* outErro
         *outError = tr("Operation completed with warnings: %1").arg(QStringList(uniqueErrors.begin(), uniqueErrors.end()).join("; "));
     }
 
+    const int deletedCount = static_cast<int>(deletedIdSet.size());
     qDebug() << "TaskRepository: Soft deleted" << deletedCount << "of" << totalToFind << "tasks";
     return deletedCount;
 }
@@ -2796,6 +2933,17 @@ bool TaskRepository::saveFileRecords(const QString& taskId, const QList<FileReco
         }
         database = db.getDatabase();
     }
+    
+    
+    for (const FileRecord& record : records) {
+        if (!record.isValid()) {
+            const QString error = tr("Invalid file record: missing required fields");
+            qWarning() << "TaskRepository:" << error << "task:" << taskId;
+            emit errorOccurred(error);
+            return false;
+        }
+    }
+
     const int BATCH_SIZE = 60;
     const int COMMIT_BATCH_SIZE = 5000;
     int totalRecords = records.size();
@@ -2935,6 +3083,25 @@ bool TaskRepository::updateFileRecord(const QString& taskId, const FileRecord& r
     }
 
     
+    
+    
+    const QString subtaskId = record.subtaskId.trimmed();
+    const bool isPrimary = subtaskId.isEmpty() || subtaskId == QLatin1String("0");
+    const QString subtaskCondition = isPrimary
+        ? QStringLiteral("(subtask_id IS NULL OR subtask_id = '' OR subtask_id = '0')")
+        : QStringLiteral("subtask_id = :subtask_id");
+    const QString updateSql = QString(R"(
+            UPDATE file_records
+            SET bytes_copied = :bytes_copied,
+                progress = :progress,
+                status = :status,
+                error_message = :error_message,
+                checksum = :checksum,
+                checksum_type = :checksum_type,
+                checksum_date = :checksum_date
+            WHERE task_id = :task_id AND file_path = :file_path AND )") + subtaskCondition;
+
+    
     QSqlDatabase targetDb = findDatabaseForTask(taskId);
     
     if (targetDb.isValid() && targetDb.isOpen()) {
@@ -2947,18 +3114,7 @@ bool TaskRepository::updateFileRecord(const QString& taskId, const FileRecord& r
         }
 
         QSqlQuery query(targetDb);
-        query.prepare(R"(
-            UPDATE file_records 
-            SET bytes_copied = :bytes_copied,
-                progress = :progress,
-                status = :status,
-                error_message = :error_message,
-                checksum = :checksum,
-                checksum_type = :checksum_type,
-                checksum_date = :checksum_date,
-                destination_path = :destination_path
-            WHERE task_id = :task_id AND file_path = :file_path
-        )");
+        query.prepare(updateSql);
 
         query.bindValue(":bytes_copied", record.bytesCopied);
         query.bindValue(":progress", record.progress);
@@ -2967,7 +3123,9 @@ bool TaskRepository::updateFileRecord(const QString& taskId, const FileRecord& r
         query.bindValue(":checksum", record.checksum.isEmpty() ? QVariant() : record.checksum);
         query.bindValue(":checksum_type", static_cast<int>(record.checksumType));
         query.bindValue(":checksum_date", record.checksumDate.isValid() ? record.checksumDate.toString(Qt::ISODate) : QVariant());
-        query.bindValue(":destination_path", record.destinationPath.isEmpty() ? QVariant() : record.destinationPath);
+        if (!isPrimary) {
+            query.bindValue(":subtask_id", subtaskId);
+        }
         query.bindValue(":task_id", taskId);
         query.bindValue(":file_path", record.filePath);
 
@@ -3006,18 +3164,7 @@ bool TaskRepository::updateFileRecord(const QString& taskId, const FileRecord& r
         if (!guard.isActive()) continue;
 
         QSqlQuery query(database);
-        query.prepare(R"(
-            UPDATE file_records 
-            SET bytes_copied = :bytes_copied,
-                progress = :progress,
-                status = :status,
-                error_message = :error_message,
-                checksum = :checksum,
-                checksum_type = :checksum_type,
-                checksum_date = :checksum_date,
-                destination_path = :destination_path
-            WHERE task_id = :task_id AND file_path = :file_path
-        )");
+        query.prepare(updateSql);
 
         query.bindValue(":bytes_copied", record.bytesCopied);
         query.bindValue(":progress", record.progress);
@@ -3026,7 +3173,9 @@ bool TaskRepository::updateFileRecord(const QString& taskId, const FileRecord& r
         query.bindValue(":checksum", record.checksum.isEmpty() ? QVariant() : record.checksum);
         query.bindValue(":checksum_type", static_cast<int>(record.checksumType));
         query.bindValue(":checksum_date", record.checksumDate.isValid() ? record.checksumDate.toString(Qt::ISODate) : QVariant());
-        query.bindValue(":destination_path", record.destinationPath.isEmpty() ? QVariant() : record.destinationPath);
+        if (!isPrimary) {
+            query.bindValue(":subtask_id", subtaskId);
+        }
         query.bindValue(":task_id", taskId);
         query.bindValue(":file_path", record.filePath);
 
@@ -3098,7 +3247,7 @@ QList<FileRecord> TaskRepository::getFileRecords(const QString& taskId)
                destination_path, created_date
         FROM file_records
         WHERE task_id = :task_id
-        ORDER BY file_name ASC
+        ORDER BY file_name ASC, rowid
         LIMIT :max_records
     )";
 
@@ -3131,7 +3280,8 @@ QList<FileRecord> TaskRepository::getFileRecords(const QString& taskId)
     
     if (databases.size() > 1 && result.size() > 1) {
         std::sort(result.begin(), result.end(), [](const FileRecord& a, const FileRecord& b) {
-            return a.fileName.compare(b.fileName, Qt::CaseInsensitive) < 0;
+            
+            return a.fileName != b.fileName ? (a.fileName < b.fileName) : (a.filePath < b.filePath);
         });
     }
 
@@ -3157,7 +3307,7 @@ QList<FileRecord> TaskRepository::getFileRecords(const QString& taskId, const QL
                destination_path, created_date
         FROM file_records
         WHERE task_id = :task_id
-        ORDER BY file_name ASC
+        ORDER BY file_name ASC, rowid
     )";
 
     for (const QSqlDatabase& database : databases) {
@@ -3173,14 +3323,16 @@ QList<FileRecord> TaskRepository::getFileRecords(const QString& taskId, const QL
 
     if (databases.size() > 1) {
         std::sort(result.begin(), result.end(), [](const FileRecord& a, const FileRecord& b) {
-            return a.fileName.compare(b.fileName, Qt::CaseInsensitive) < 0;
+            
+            return a.fileName != b.fileName ? (a.fileName < b.fileName) : (a.filePath < b.filePath);
         });
     }
     return result;
 }
 
-int TaskRepository::getFileRecordCount(const QString& taskId)
+int TaskRepository::getFileRecordCount(const QString& taskId, bool* ok)
 {
+    if (ok) *ok = true;
     if (taskId.isEmpty()) return 0;
 
     QSqlDatabase targetDb = findDatabaseForTask(taskId);
@@ -3204,7 +3356,11 @@ int TaskRepository::getFileRecordCount(const QString& taskId)
         }
     }
 
-    if (!targetDb.isValid() || !targetDb.isOpen()) return 0;
+    
+    if (!targetDb.isValid() || !targetDb.isOpen()) {
+        if (ok) *ok = false;
+        return 0;
+    }
 
     QSqlQuery query(targetDb);
     query.prepare("SELECT COUNT(*) FROM file_records WHERE task_id = :task_id");
@@ -3213,20 +3369,28 @@ int TaskRepository::getFileRecordCount(const QString& taskId)
     if (query.exec() && query.next()) {
         return query.value(0).toInt();
     }
+    qWarning() << "TaskRepository: Failed to count file records for task" << taskId
+               << ":" << query.lastError().text();
+    if (ok) *ok = false;
     return 0;
 }
 
-QList<FileRecord> TaskRepository::getFileRecordsPaginated(const QString& taskId, int offset, int limit)
+QList<FileRecord> TaskRepository::getFileRecordsPaginated(const QString& taskId, int offset, int limit, bool* ok)
 {
     QList<FileRecord> result;
-    if (taskId.isEmpty()) return result;
+    if (ok) *ok = true;
+    if (taskId.isEmpty() || limit <= 0) return result;
+    if (offset < 0) offset = 0;
 
     auto& sm = ShardManager::instance();
     QList<QSqlDatabase> databases = getDatabasesForCurrentThread();
 
     if (databases.isEmpty()) {
         auto& db = DatabaseManager::instance();
-        if (!db.isConnected()) return result;
+        if (!db.isConnected()) {
+            if (ok) *ok = false;
+            return result;
+        }
         databases.append(db.getDatabase());
     }
 
@@ -3245,7 +3409,10 @@ QList<FileRecord> TaskRepository::getFileRecordsPaginated(const QString& taskId,
         }
     }
     
-    if (!targetDb.isValid() || !targetDb.isOpen()) return result;
+    if (!targetDb.isValid() || !targetDb.isOpen()) {
+        if (ok) *ok = false;
+        return result;
+    }
 
     
     QSqlQuery cntQ(targetDb);
@@ -3254,17 +3421,24 @@ QList<FileRecord> TaskRepository::getFileRecordsPaginated(const QString& taskId,
     int totalCount = 0;
     if (cntQ.exec() && cntQ.next()) {
         totalCount = cntQ.value(0).toInt();
+    } else {
+        
+        qWarning() << "TaskRepository: Failed to count file records:" << cntQ.lastError().text();
+        if (ok) *ok = false;
+        return result;
     }
+    if (totalCount > 0 && offset >= totalCount) return result;
 
-    bool useReverse = (offset > totalCount / 2) && (totalCount > limit * 2);
+    bool useReverse = (offset > totalCount / 2) && (qint64(totalCount) > qint64(limit) * 2);
     int queryOffset = offset;
     int queryLimit = limit;
     if (useReverse) {
-        int endPos = offset + limit;
+        int endPos = clampedPageEnd(offset, limit, totalCount);
         if (endPos > totalCount) endPos = totalCount;
         queryOffset = totalCount - endPos;
-        queryLimit = endPos - offset;
+        queryLimit = qMax(0, endPos - offset);
         if (queryOffset < 0) queryOffset = 0;
+        if (queryLimit <= 0) return result;
     }
 
     QString orderDir = useReverse ? "DESC" : "ASC";
@@ -3278,10 +3452,10 @@ QList<FileRecord> TaskRepository::getFileRecordsPaginated(const QString& taskId,
         WHERE rowid IN (
             SELECT rowid FROM file_records
             WHERE task_id = :task_id
-            ORDER BY file_name %1
+            ORDER BY file_name %1, rowid %1
             LIMIT :limit OFFSET :offset
         )
-        ORDER BY file_name %1
+        ORDER BY file_name %1, rowid %1
     )").arg(orderDir);
 
     QSqlQuery query(targetDb);
@@ -3293,6 +3467,7 @@ QList<FileRecord> TaskRepository::getFileRecordsPaginated(const QString& taskId,
     if (!query.exec()) {
         qWarning() << "TaskRepository: Failed to query file records:"
                    << query.lastError().text();
+        if (ok) *ok = false;
         return result;
     }
 
@@ -3310,7 +3485,8 @@ QList<FileRecord> TaskRepository::getFileRecordsPaginated(const QString& taskId,
 QList<FileRecord> TaskRepository::getFileRecordsPaginatedByDest(const QString& taskId, const QString& destPathPrefix, int offset, int limit)
 {
     QList<FileRecord> result;
-    if (taskId.isEmpty()) return result;
+    if (taskId.isEmpty() || limit <= 0) return result;
+    if (offset < 0) offset = 0;
 
     
     QString escapedPrefix = destPathPrefix;
@@ -3357,22 +3533,24 @@ QList<FileRecord> TaskRepository::getFileRecordsPaginatedByDest(const QString& t
     if (countQuery.exec() && countQuery.next()) {
         totalCount = countQuery.value(0).toInt();
     }
+    if (totalCount > 0 && offset >= totalCount) return result;
 
     
     
     
-    bool useReverse = (offset > totalCount / 2) && (totalCount > limit * 2);
+    bool useReverse = (offset > totalCount / 2) && (qint64(totalCount) > qint64(limit) * 2);
     int reverseOffset = 0;
     int reverseLimit = limit;
     if (useReverse) {
         
         
         
-        int endPos = offset + limit;
+        int endPos = clampedPageEnd(offset, limit, totalCount);
         if (endPos > totalCount) endPos = totalCount;
         reverseOffset = totalCount - endPos;
-        reverseLimit = endPos - offset;
+        reverseLimit = qMax(0, endPos - offset);
         if (reverseOffset < 0) reverseOffset = 0;
+        if (reverseLimit <= 0) return result;
     }
 
     QString destFilter = destPathPrefix.isEmpty() ? "" : " AND destination_path LIKE :dest_prefix ESCAPE '\\'";
@@ -3391,10 +3569,10 @@ QList<FileRecord> TaskRepository::getFileRecordsPaginatedByDest(const QString& t
         WHERE rowid IN (
             SELECT rowid FROM file_records
             WHERE task_id = :task_id%1
-            ORDER BY file_name %2
+            ORDER BY file_name %2, rowid %2
             LIMIT :limit OFFSET :offset
         )
-        ORDER BY file_name %2
+        ORDER BY file_name %2, rowid %2
     )").arg(destFilter, orderDir);
 
     QSqlQuery query(targetDb);
@@ -3467,18 +3645,14 @@ QList<int> TaskRepository::getFileRecordCountsByDest(const QString& taskId, cons
         return counts;
     }
 
-    
-    if (destPaths.size() == 1) {
-        counts.append(getFileRecordCount(taskId));
-        return counts;
-    }
-
     QSqlDatabase targetDb = findDatabaseForTask(taskId);
     if (!targetDb.isValid() || !targetDb.isOpen()) {
         counts.fill(0, destPaths.size());
         return counts;
     }
 
+    
+    
     
     
     QSqlQuery query(targetDb);
@@ -3488,7 +3662,9 @@ QList<int> TaskRepository::getFileRecordCountsByDest(const QString& taskId, cons
     QMap<QString, int> subtaskCounts;
     if (query.exec()) {
         while (query.next()) {
-            subtaskCounts[query.value(0).toString()] = query.value(1).toInt();
+            
+            const QString key = query.value(0).toString().trimmed();
+            subtaskCounts[key.isEmpty() ? QStringLiteral("0") : key] += query.value(1).toInt();
         }
     }
 
@@ -3500,13 +3676,20 @@ QList<int> TaskRepository::getFileRecordCountsByDest(const QString& taskId, cons
 }
 
 QList<FileRecord> TaskRepository::getFileRecordsPaginatedBySubtask(const QString& taskId, const QString& subtaskId,
-                                                                    int offset, int limit, int totalCount)
+                                                                    int offset, int limit, int totalCount,
+                                                                    bool* ok)
 {
     QList<FileRecord> result;
-    if (taskId.isEmpty()) return result;
+    if (ok) *ok = true;
+    if (taskId.isEmpty() || limit <= 0) return result;
+    if (offset < 0) offset = 0;
 
     QSqlDatabase targetDb = findDatabaseForTask(taskId);
-    if (!targetDb.isValid() || !targetDb.isOpen()) return result;
+    if (!targetDb.isValid() || !targetDb.isOpen()) {
+        
+        if (ok) *ok = false;
+        return result;
+    }
 
     
     if (totalCount <= 0) {
@@ -3517,18 +3700,31 @@ QList<FileRecord> TaskRepository::getFileRecordsPaginatedBySubtask(const QString
         if (cntQ.exec() && cntQ.next()) {
             totalCount = cntQ.value(0).toInt();
         }
+    } else if (offset > totalCount / 2) {
+        
+        
+        QSqlQuery cntQ(targetDb);
+        cntQ.prepare("SELECT COUNT(*) FROM file_records WHERE task_id = :task_id AND subtask_id = :subtask_id");
+        cntQ.bindValue(":task_id", taskId);
+        cntQ.bindValue(":subtask_id", subtaskId);
+        if (cntQ.exec() && cntQ.next()) {
+            totalCount = cntQ.value(0).toInt();
+        }
     }
 
+    if (totalCount > 0 && offset >= totalCount) return result;
+
     
-    bool useReverse = (offset > totalCount / 2) && (totalCount > limit * 2);
+    bool useReverse = (offset > totalCount / 2) && (qint64(totalCount) > qint64(limit) * 2);
     int queryOffset = offset;
     int queryLimit = limit;
     if (useReverse) {
-        int endPos = offset + limit;
+        int endPos = clampedPageEnd(offset, limit, totalCount);
         if (endPos > totalCount) endPos = totalCount;
         queryOffset = totalCount - endPos;
-        queryLimit = endPos - offset;
+        queryLimit = qMax(0, endPos - offset);
         if (queryOffset < 0) queryOffset = 0;
+        if (queryLimit <= 0) return result;
     }
 
     QString orderDir = useReverse ? "DESC" : "ASC";
@@ -3542,10 +3738,10 @@ QList<FileRecord> TaskRepository::getFileRecordsPaginatedBySubtask(const QString
         WHERE rowid IN (
             SELECT rowid FROM file_records
             WHERE task_id = :task_id AND subtask_id = :subtask_id
-            ORDER BY file_name %1
+            ORDER BY file_name %1, rowid %1
             LIMIT :limit OFFSET :offset
         )
-        ORDER BY file_name %1
+        ORDER BY file_name %1, rowid %1
     )").arg(orderDir);
 
     QSqlQuery query(targetDb);
@@ -3558,6 +3754,7 @@ QList<FileRecord> TaskRepository::getFileRecordsPaginatedBySubtask(const QString
     if (!query.exec()) {
         qWarning() << "TaskRepository: Failed to query file records by subtask:"
                    << query.lastError().text();
+        if (ok) *ok = false;
         return result;
     }
 
@@ -3618,6 +3815,11 @@ QList<FileRecord> TaskRepository::getPrimaryFileRecordsPaginated(const QString& 
         if (ok) *ok = true;
         return result;
     }
+    if (limit <= 0) {
+        if (ok) *ok = true;
+        return result;
+    }
+    if (offset < 0) offset = 0;
     
     if (ok) *ok = false;
 
@@ -3652,17 +3854,34 @@ QList<FileRecord> TaskRepository::getPrimaryFileRecordsPaginated(const QString& 
         if (cntQ.exec() && cntQ.next()) {
             totalCount = cntQ.value(0).toInt();
         }
+    } else if (offset > totalCount / 2) {
+        
+        
+        QSqlQuery cntQ(targetDb);
+        cntQ.prepare("SELECT COUNT(*) FROM file_records WHERE task_id = :task_id AND (subtask_id IS NULL OR subtask_id = '' OR subtask_id = '0')");
+        cntQ.bindValue(":task_id", taskId);
+        if (cntQ.exec() && cntQ.next()) {
+            totalCount = cntQ.value(0).toInt();
+        }
+    }
+    if (totalCount > 0 && offset >= totalCount) {
+        if (ok) *ok = true;
+        return result;
     }
 
-    bool useReverse = (offset > totalCount / 2) && (totalCount > limit * 2);
+    bool useReverse = (offset > totalCount / 2) && (qint64(totalCount) > qint64(limit) * 2);
     int queryOffset = offset;
     int queryLimit = limit;
     if (useReverse) {
-        int endPos = offset + limit;
+        int endPos = clampedPageEnd(offset, limit, totalCount);
         if (endPos > totalCount) endPos = totalCount;
         queryOffset = totalCount - endPos;
-        queryLimit = endPos - offset;
+        queryLimit = qMax(0, endPos - offset);
         if (queryOffset < 0) queryOffset = 0;
+        if (queryLimit <= 0) {
+            if (ok) *ok = true;
+            return result;
+        }
     }
 
     QString orderDir = useReverse ? "DESC" : "ASC";
@@ -3676,10 +3895,10 @@ QList<FileRecord> TaskRepository::getPrimaryFileRecordsPaginated(const QString& 
         WHERE rowid IN (
             SELECT rowid FROM file_records
             WHERE task_id = :task_id AND (subtask_id IS NULL OR subtask_id = '' OR subtask_id = '0')
-            ORDER BY file_name %1
+            ORDER BY file_name %1, rowid %1
             LIMIT :limit OFFSET :offset
         )
-        ORDER BY file_name %1
+        ORDER BY file_name %1, rowid %1
     )").arg(orderDir);
 
     QSqlQuery query(targetDb);
@@ -3707,7 +3926,7 @@ QList<FileRecord> TaskRepository::getPrimaryFileRecordsPaginated(const QString& 
     return result;
 }
 
-QList<TaskRecord> TaskRepository::getAllVisibleTasks()
+QList<TaskRecord> TaskRepository::getAllVisibleTasks(bool* ok)
 {
     QList<TaskRecord> result;
 
@@ -3726,6 +3945,7 @@ QList<TaskRecord> TaskRepository::getAllVisibleTasks()
             QString error = tr("Database not connected");
             qWarning() << "TaskRepository:" << error;
             emit errorOccurred(error);
+            if (ok) *ok = false;
             return result;
         }
         databases.append(db.getDatabase());
@@ -3746,11 +3966,11 @@ QList<TaskRecord> TaskRepository::getAllVisibleTasks()
         FROM tasks
         WHERE is_deleted = 0
           AND is_archived = 0
-        ORDER BY created_at DESC
+        ORDER BY julianday(created_at, 'utc') DESC
     )";
 
     QMap<QString, QVariant> bindings;
-    result = queryAcrossShards(sql, bindings, databases);
+    result = queryAcrossShards(sql, bindings, databases, ok);
 
     
     std::sort(result.begin(), result.end(), [](const TaskRecord& a, const TaskRecord& b) {
@@ -3761,10 +3981,12 @@ QList<TaskRecord> TaskRepository::getAllVisibleTasks()
     return result;
 }
 
-QList<TaskRecord> TaskRepository::getAllVisibleTasksPaged(int page, int pageSize, int& totalCount)
+QList<TaskRecord> TaskRepository::getAllVisibleTasksPaged(int page, int pageSize, int& totalCount,
+                                                           bool* queryOk)
 {
     QList<TaskRecord> result;
     totalCount = 0;
+    if (queryOk) *queryOk = true;
 
     if (page < 1 || pageSize < 1) return result;
 
@@ -3777,7 +3999,10 @@ QList<TaskRecord> TaskRepository::getAllVisibleTasksPaged(int page, int pageSize
     }
     if (databases.isEmpty()) {
         auto& db = DatabaseManager::instance();
-        if (!db.isConnected()) return result;
+        if (!db.isConnected()) {
+            if (queryOk) *queryOk = false;
+            return result;
+        }
         databases.append(db.getDatabase());
     }
 
@@ -3787,31 +4012,46 @@ QList<TaskRecord> TaskRepository::getAllVisibleTasksPaged(int page, int pageSize
     QString countSql = QString("SELECT id FROM tasks %1").arg(whereClause);
     QSet<QString> uniqueIds;
     for (const QSqlDatabase& database : databases) {
-        if (!database.isValid() || !database.isOpen()) continue;
+        if (!database.isValid() || !database.isOpen()) {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: Skipping invalid/closed shard in visible-task COUNT:"
+                       << database.connectionName();
+            continue;
+        }
         QSqlQuery countQuery(database);
         if (countQuery.exec(countSql)) {
             while (countQuery.next()) {
                 uniqueIds.insert(countQuery.value(0).toString());
             }
+        } else {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: Visible-task COUNT failed for shard"
+                       << database.connectionName() << ":" << countQuery.lastError().text();
         }
     }
     totalCount = uniqueIds.size();
 
     if (totalCount == 0) return result;
 
-    int offset = (page - 1) * pageSize;
+    const qint64 requestedOffset = (qint64(page) - 1) * qint64(pageSize);
+    if (requestedOffset >= totalCount) return result;
+    const int offset = static_cast<int>(requestedOffset);
 
     
     if (databases.size() == 1) {
         const QSqlDatabase& database = databases.first();
-        if (!database.isValid() || !database.isOpen()) return result;
+        if (!database.isValid() || !database.isOpen()) {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: getAllVisibleTasksPaged skipped invalid/closed database";
+            return result;
+        }
 
         
         
         
         if (offset >= totalCount) return result;
 
-        bool useReverse = (offset > totalCount / 2) && (totalCount > pageSize * 2);
+        bool useReverse = (offset > totalCount / 2) && (qint64(totalCount) > qint64(pageSize) * 2);
         int queryOffset = offset;
         int queryLimit = pageSize;
         
@@ -3820,7 +4060,7 @@ QList<TaskRecord> TaskRepository::getAllVisibleTasksPaged(int page, int pageSize
         QString orderDir = useReverse ? "ASC" : "DESC";
 
         if (useReverse) {
-            int endPos = offset + pageSize;
+            int endPos = clampedPageEnd(offset, pageSize, totalCount);
             if (endPos > totalCount) endPos = totalCount;
             queryOffset = totalCount - endPos;
             queryLimit = endPos - offset;
@@ -3839,18 +4079,27 @@ QList<TaskRecord> TaskRepository::getAllVisibleTasksPaged(int page, int pageSize
             "is_deleted, deleted_at, "
             "is_archived, archived_at, "
             "has_file_details, priority "
-            "FROM tasks %1 ORDER BY created_at %2, id %2 LIMIT :limit OFFSET :offset"
+            "FROM tasks %1 ORDER BY julianday(created_at, 'utc') %2, id %2 LIMIT :limit OFFSET :offset"
         ).arg(whereClause, orderDir);
 
         QSqlQuery query(database);
-        query.prepare(dataSql);
+        if (!query.prepare(dataSql)) {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: getAllVisibleTasksPaged data query prepare failed:"
+                       << query.lastError().text();
+            return result;
+        }
         query.bindValue(":limit", queryLimit);
         query.bindValue(":offset", queryOffset);
 
-        if (query.exec()) {
-            while (query.next()) {
-                result.append(recordFromQuery(query));
-            }
+        if (!query.exec()) {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: getAllVisibleTasksPaged data query exec failed:"
+                       << query.lastError().text();
+            return result;
+        }
+        while (query.next()) {
+            result.append(recordFromQuery(query));
         }
 
         if (useReverse && result.size() > 1) {
@@ -3861,7 +4110,7 @@ QList<TaskRecord> TaskRepository::getAllVisibleTasksPaged(int page, int pageSize
 
     
     
-    int fetchLimit = offset + pageSize;
+    int fetchLimit = clampedPageEnd(offset, pageSize, totalCount);
 
     
     if (offset >= totalCount) {
@@ -3874,17 +4123,32 @@ QList<TaskRecord> TaskRepository::getAllVisibleTasksPaged(int page, int pageSize
 
     
     QString dataSql = QString(
-        "SELECT %1 FROM tasks %2 ORDER BY created_at DESC, id DESC LIMIT :limit"
+        "SELECT %1 FROM tasks %2 ORDER BY julianday(created_at, 'utc') DESC, id DESC LIMIT :limit"
     ).arg(TaskColumns::SELECT_ALL, whereClause);
 
     for (const QSqlDatabase& database : databases) {
-        if (!database.isValid() || !database.isOpen()) continue;
+        if (!database.isValid() || !database.isOpen()) {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: Skipping invalid/closed shard in visible-task page query:"
+                       << database.connectionName();
+            continue;
+        }
 
         QSqlQuery query(database);
-        query.prepare(dataSql);
+        if (!query.prepare(dataSql)) {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: Failed to prepare visible-task page query for shard"
+                       << database.connectionName() << ":" << query.lastError().text();
+            continue;
+        }
         query.bindValue(":limit", fetchLimit);
 
-        if (!query.exec()) continue;
+        if (!query.exec()) {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: Visible-task page query failed for shard"
+                       << database.connectionName() << ":" << query.lastError().text();
+            continue;
+        }
         while (query.next()) {
             allResults.append(recordFromQuery(query));
         }
@@ -3941,7 +4205,7 @@ QList<TaskRecord> TaskRepository::getRecentVisibleTasks()
         FROM tasks
         WHERE is_deleted = 0
           AND is_archived = 0
-        ORDER BY created_at DESC
+        ORDER BY julianday(created_at, 'utc') DESC
     )";
 
     QMap<QString, QVariant> bindings;
@@ -4025,7 +4289,7 @@ QList<TaskRecord> TaskRepository::getRecentVisibleTasksWithArchivedCount(int* ar
     return result;
 }
 
-QList<TaskRecord> TaskRepository::getArchivedTasks()
+QList<TaskRecord> TaskRepository::getArchivedTasks(bool* ok)
 {
     
     QString sql = R"(
@@ -4043,7 +4307,7 @@ QList<TaskRecord> TaskRepository::getArchivedTasks()
         FROM tasks
         WHERE is_deleted = 0
           AND is_archived = 1
-        ORDER BY created_at DESC
+        ORDER BY julianday(created_at, 'utc') DESC
     )";
     
     QMap<QString, QVariant> bindings;
@@ -4063,12 +4327,13 @@ QList<TaskRecord> TaskRepository::getArchivedTasks()
             QString error = tr("Database not connected");
             qWarning() << "TaskRepository:" << error;
             emit errorOccurred(error);
+            if (ok) *ok = false;
             return QList<TaskRecord>();
         }
         databases.append(db.getDatabase());
     }
     
-    QList<TaskRecord> result = queryAcrossShards(sql, bindings, databases);
+    QList<TaskRecord> result = queryAcrossShards(sql, bindings, databases, ok);
     
     
     std::sort(result.begin(), result.end(), [](const TaskRecord& a, const TaskRecord& b) {
@@ -4168,9 +4433,9 @@ QList<TaskRecord> TaskRepository::getTasksByDateRange(const QDateTime& start, co
         FROM tasks
         WHERE is_deleted = 0
           AND is_archived = 0
-          AND created_at >= :start_date
-          AND created_at <= :end_date
-        ORDER BY created_at DESC
+          AND julianday(created_at, 'utc') >= julianday(:start_date, 'utc')
+          AND julianday(created_at, 'utc') <= julianday(:end_date, 'utc')
+        ORDER BY julianday(created_at, 'utc') DESC
     )";
 
     QMap<QString, QVariant> bindings;
@@ -4232,7 +4497,7 @@ QList<TaskRecord> TaskRepository::getTasksByStatus(Task::Status status, bool inc
         WHERE is_deleted = 0
           AND (:include_archived = 1 OR is_archived = 0)
           AND status = :status
-        ORDER BY created_at DESC
+        ORDER BY julianday(created_at, 'utc') DESC
     )";
 
     QMap<QString, QVariant> bindings;
@@ -4298,7 +4563,7 @@ QList<TaskRecord> TaskRepository::searchTasksByName(const QString& keyword)
         WHERE is_deleted = 0
           AND is_archived = 0
           AND name LIKE :keyword ESCAPE '\'
-        ORDER BY created_at DESC
+        ORDER BY julianday(created_at, 'utc') DESC
         LIMIT :max_results
     )";
 
@@ -4329,6 +4594,7 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
         auto& db = DatabaseManager::instance();
         if (!db.isConnected()) {
             qWarning() << "TaskRepository: Database not connected";
+            totalCount = -1;
             return {};
         }
         databases.append(db.getDatabase());
@@ -4346,7 +4612,19 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
     QList<FileQueryResult> result;
     totalCount = 0;
 
-    if (databases.isEmpty()) return result;
+    if (databases.isEmpty()) {
+        totalCount = -1;
+        return result;
+    }
+
+    bool queryComplete = true;
+    struct QueryFailureGuard {
+        int& totalCount;
+        bool& queryComplete;
+        ~QueryFailureGuard() {
+            if (!queryComplete) totalCount = -1;
+        }
+    } queryFailureGuard{totalCount, queryComplete};
 
     auto buildExtCondition = [&](const QString& tableAlias = "f") -> QString {
         if (params.fileExtensions.isEmpty() && !params.fileExtensionHasOther) return QString();
@@ -4367,7 +4645,10 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
             for (int i = 0; i < excCount; ++i) {
                 excPlaceholders.append(QString(":exc_%1").arg(i));
             }
-            extParts.append(QString("LOWER(%1.file_extension) NOT IN (%2)").arg(tableAlias, excPlaceholders.join(", ")));
+            
+            
+            extParts.append(QString("LOWER(%1.file_extension) NOT IN (%2) OR %1.file_extension IS NULL")
+                                .arg(tableAlias, excPlaceholders.join(", ")));
         }
         if (extParts.isEmpty()) return QString();
         if (extParts.size() == 1) return extParts[0];
@@ -4397,10 +4678,10 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
         if (!extCond.isEmpty()) conditions.append(extCond);
     }
     if (params.dateStart.isValid()) {
-        conditions.append("t.created_at >= :date_start");
+        conditions.append("julianday(t.created_at, 'utc') >= julianday(:date_start, 'utc')");
     }
     if (params.dateEnd.isValid()) {
-        conditions.append("t.created_at <= :date_end");
+        conditions.append("julianday(t.created_at, 'utc') <= julianday(:date_end, 'utc')");
     }
     if (params.sizeMin >= 0) {
         conditions.append("f.file_size >= :size_min");
@@ -4456,12 +4737,13 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
     if (params.dateStart.isValid() || params.dateEnd.isValid()) {
         useInClause = true;
         QString preFetchSql = "SELECT id FROM tasks WHERE is_deleted = 0 AND is_archived = 0";
-        if (params.dateStart.isValid()) preFetchSql += " AND created_at >= :date_start";
-        if (params.dateEnd.isValid()) preFetchSql += " AND created_at <= :date_end";
+        if (params.dateStart.isValid()) preFetchSql += " AND julianday(created_at, 'utc') >= julianday(:date_start, 'utc')";
+        if (params.dateEnd.isValid()) preFetchSql += " AND julianday(created_at, 'utc') <= julianday(:date_end, 'utc')";
 
         for (int si = 0; si < databases.size(); ++si) {
             const QSqlDatabase& db = databases[si];
             if (!db.isValid() || !db.isOpen()) {
+                queryComplete = false;
                 shardHasData[si] = false;
                 continue;
             }
@@ -4476,6 +4758,8 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                     shardTaskIds[si].append(preFetch.value(0).toString());
                 }
                 shardHasData[si] = !shardTaskIds[si].isEmpty();
+            } else {
+                queryComplete = false;
             }
             if (cancelFlag && cancelFlag->load()) return result;
         }
@@ -4483,7 +4767,11 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
 
     
     QList<int> shardCounts;
-    if (params.cachedTotalCount >= 0 && params.shardCounts.size() == databases.size()) {
+    
+    
+    const qint64 requestedFileOffset = (qint64(params.page) - 1) * qint64(params.pageSize);
+    if (params.cachedTotalCount >= 0 && params.shardCounts.size() == databases.size()
+        && requestedFileOffset < params.cachedTotalCount) {
         
         totalCount = params.cachedTotalCount;
         shardCounts = params.shardCounts;
@@ -4508,7 +4796,13 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
 
         for (int si = 0; si < databases.size(); ++si) {
             const QSqlDatabase& database = databases[si];
-            if (!database.isValid() || !database.isOpen() || !shardHasData[si]) {
+            if (!database.isValid() || !database.isOpen()) {
+                queryComplete = false;
+                shardCounts.append(0);
+                reportProgressPermille((int)(500.0 * (si + 1) / totalShards));
+                continue;
+            }
+            if (!shardHasData[si]) {
                 shardCounts.append(0);
                 reportProgressPermille((int)(500.0 * (si + 1) / totalShards));
                 continue;
@@ -4548,6 +4842,8 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                     }
                     if (countQuery.exec() && countQuery.next()) {
                         cnt = countQuery.value(0).toInt();
+                    } else {
+                        queryComplete = false;
                     }
                 } else {
                     
@@ -4576,6 +4872,8 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                         }
                         if (countQuery.exec() && countQuery.next()) {
                             cnt += countQuery.value(0).toInt();
+                        } else {
+                            queryComplete = false;
                         }
                     }
                 }
@@ -4585,10 +4883,10 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                 taskConditions.append("t.is_deleted = 0");
                 taskConditions.append("t.is_archived = 0");
                 if (params.dateStart.isValid()) {
-                    taskConditions.append("t.created_at >= :date_start");
+                    taskConditions.append("julianday(t.created_at, 'utc') >= julianday(:date_start, 'utc')");
                 }
                 if (params.dateEnd.isValid()) {
-                    taskConditions.append("t.created_at <= :date_end");
+                    taskConditions.append("julianday(t.created_at, 'utc') <= julianday(:date_end, 'utc')");
                 }
                 QString taskWhereClause = taskConditions.join(" AND ");
                 QString fileWhereClause = fileConditions.isEmpty() ? "" : (" AND " + fileConditions.join(" AND "));
@@ -4603,6 +4901,8 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                 bindParams(countQuery);
                 if (countQuery.exec() && countQuery.next()) {
                     cnt = countQuery.value(0).toInt();
+                } else {
+                    queryComplete = false;
                 }
             }
 
@@ -4624,8 +4924,12 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
     if (cancelFlag && cancelFlag->load()) return result;
 
     
-    int offset = (params.page >= 1 && params.pageSize > 0) ? (params.page - 1) * params.pageSize : 0;
-    int limit = (params.pageSize > 0) ? params.pageSize : totalCount;
+    const qint64 requestedOffset = (params.page >= 1 && params.pageSize > 0)
+        ? (qint64(params.page) - 1) * qint64(params.pageSize) : 0;
+    if (requestedOffset >= totalCount) return result;
+    const int offset = static_cast<int>(requestedOffset);
+    int limit = qMin((params.pageSize > 0) ? params.pageSize : totalCount,
+                     MAX_FILE_SEARCH_RESULTS);
 
     
     
@@ -4634,13 +4938,16 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
     
     if (databases.size() == 1) {
         const QSqlDatabase& database = databases.first();
-        if (!database.isValid() || !database.isOpen()) return result;
+        if (!database.isValid() || !database.isOpen()) {
+            queryComplete = false;
+            return result;
+        }
 
-        bool useReverse = (offset > totalCount / 2) && (totalCount > limit * 2);
+        bool useReverse = (offset > totalCount / 2) && (qint64(totalCount) > qint64(limit) * 2);
         int queryOffset = offset;
         int queryLimit = limit;
         if (useReverse) {
-            int endPos = offset + limit;
+            int endPos = clampedPageEnd(offset, limit, totalCount);
             if (endPos > totalCount) endPos = totalCount;
             queryOffset = totalCount - endPos;
             queryLimit = endPos - offset;
@@ -4656,7 +4963,7 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
             "f.destination_path, f.created_date, "
             "t.name AS task_name, t.created_at AS task_created_at "
             "FROM file_records f INNER JOIN tasks t ON f.task_id = t.id %1 "
-            "ORDER BY f.file_name %2 LIMIT :limit OFFSET :offset").arg(whereClause, orderDir);
+            "ORDER BY f.file_name %2, f.task_id %2, f.id %2 LIMIT :limit OFFSET :offset").arg(whereClause, orderDir);
 
         QSqlQuery query(database);
         query.prepare(dataSql);
@@ -4676,6 +4983,8 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                 }
                 result.append(queryResult);
             }
+        } else {
+            queryComplete = false;
         }
         if (useReverse && result.size() > 1) {
             std::reverse(result.begin(), result.end());
@@ -4686,7 +4995,16 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
 
     
     
-    int fetchLimit = offset + limit;
+    if (offset >= MAX_FILE_SEARCH_RESULTS) {
+        qWarning() << "TaskRepository: searchFilesPaged offset" << offset
+                   << "exceeds merge cap" << MAX_FILE_SEARCH_RESULTS;
+        queryComplete = false;
+        reportProgressPermille(1000);
+        return result;
+    }
+
+    
+    int fetchLimit = qMin(offset + limit, MAX_FILE_SEARCH_RESULTS);
 
     if (offset >= totalCount) {
         qDebug() << "TaskRepository: searchFilesPaged offset" << offset
@@ -4716,13 +5034,16 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
             if (offset >= shardCount) continue;  
 
             const QSqlDatabase& database = databases[si];
-            if (!database.isValid() || !database.isOpen()) continue;
+            if (!database.isValid() || !database.isOpen()) {
+                queryComplete = false;
+                continue;
+            }
 
-            bool useReverse = (offset > shardCount / 2) && (shardCount > limit * 2);
+            bool useReverse = (offset > shardCount / 2) && (qint64(shardCount) > qint64(limit) * 2);
             int queryOffset = offset;
             int queryLimit = limit;
             if (useReverse) {
-                int endPos = offset + limit;
+                int endPos = clampedPageEnd(offset, limit, shardCount);
                 if (endPos > shardCount) endPos = shardCount;
                 queryOffset = shardCount - endPos;
                 queryLimit = endPos - offset;
@@ -4738,7 +5059,7 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                 "f.destination_path, f.created_date, "
                 "t.name AS task_name, t.created_at AS task_created_at "
                 "FROM file_records f INNER JOIN tasks t ON f.task_id = t.id %1 "
-                "ORDER BY f.file_name %2 LIMIT :limit OFFSET :offset").arg(whereClause, orderDir);
+                "ORDER BY f.file_name %2, f.task_id %2, f.id %2 LIMIT :limit OFFSET :offset").arg(whereClause, orderDir);
 
             QSqlQuery query(database);
             query.prepare(dataSql);
@@ -4758,6 +5079,8 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                     }
                     result.append(queryResult);
                 }
+            } else {
+                queryComplete = false;
             }
             if (useReverse && result.size() > 1) {
                 std::reverse(result.begin(), result.end());
@@ -4777,7 +5100,11 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
     
     
     auto comparator = [](const FileQueryResult& a, const FileQueryResult& b) {
-        return a.fileRecord.fileName < b.fileRecord.fileName;
+        if (a.fileRecord.fileName != b.fileRecord.fileName)
+            return a.fileRecord.fileName < b.fileRecord.fileName;
+        if (a.fileRecord.taskId != b.fileRecord.taskId)
+            return a.fileRecord.taskId < b.fileRecord.taskId;
+        return a.fileRecord.id < b.fileRecord.id;
     };
 
     
@@ -4787,6 +5114,7 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
     for (int si = 0; si < databases.size(); ++si) {
         const QSqlDatabase& database = databases[si];
         if (!database.isValid() || !database.isOpen()) {
+            queryComplete = false;
             continue;
         }
 
@@ -4843,7 +5171,7 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                     "(SELECT t2.created_at FROM tasks t2 WHERE t2.id = f.task_id) AS task_created_at "
                     "FROM file_records f "
                     "WHERE f.task_id IN (%1)%2 "
-                    "ORDER BY f.file_name ASC LIMIT :limit").arg(inClause, fileWhere);
+                    "ORDER BY f.file_name ASC, f.task_id ASC, f.id ASC LIMIT :limit").arg(inClause, fileWhere);
 
                 query.prepare(dataSql);
                 
@@ -4870,6 +5198,8 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                         }
                         shardResults.append(queryResult);
                     }
+                } else {
+                    queryComplete = false;
                 }
             } else {
                 
@@ -4907,7 +5237,7 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                         "(SELECT t2.created_at FROM tasks t2 WHERE t2.id = f.task_id) AS task_created_at "
                         "FROM file_records f "
                         "WHERE f.task_id IN (%1)%2 "
-                        "ORDER BY f.file_name ASC LIMIT :limit").arg(batchInClause, fileWhere);
+                        "ORDER BY f.file_name ASC, f.task_id ASC, f.id ASC LIMIT :limit").arg(batchInClause, fileWhere);
 
                     QSqlQuery batchQuery(database);
                     batchQuery.prepare(dataSql);
@@ -4933,6 +5263,8 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                             }
                             shardResults.append(queryResult);
                         }
+                    } else {
+                        queryComplete = false;
                     }
                     if (cancelFlag && cancelFlag->load()) return result;
                 }
@@ -4940,6 +5272,9 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                 
                 
                 std::sort(shardResults.begin(), shardResults.end(), comparator);
+                if (shardResults.size() > shardFetchLimit) {
+                    shardResults = shardResults.mid(0, shardFetchLimit);
+                }
             }
         } else {
             
@@ -4950,7 +5285,7 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                 "f.destination_path, f.created_date, "
                 "t.name AS task_name, t.created_at AS task_created_at "
                 "FROM file_records f INNER JOIN tasks t ON f.task_id = t.id %1 "
-                "ORDER BY f.file_name ASC LIMIT :limit").arg(whereClause);
+                "ORDER BY f.file_name ASC, f.task_id ASC, f.id ASC LIMIT :limit").arg(whereClause);
 
             query.prepare(dataSql);
             bindParams(query);
@@ -4967,6 +5302,8 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                     }
                     shardResults.append(queryResult);
                 }
+            } else {
+                queryComplete = false;
             }
         }
 
@@ -4981,7 +5318,7 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
                 std::merge(allResults.begin(), allResults.end(),
                           shardResults.begin(), shardResults.end(),
                           std::back_inserter(merged), comparator);
-                allResults = std::move(merged);
+                allResults = merged.mid(0, MAX_FILE_SEARCH_RESULTS);
             }
         }
 
@@ -5010,9 +5347,11 @@ QList<FileQueryResult> TaskRepository::searchFilesPaged(const FileQueryParams& p
     return result;
 }
 
-QList<TaskRecord> TaskRepository::getTasksPagedEfficient(int page, int pageSize, const TaskQueryParams& params, int& totalCount)
+QList<TaskRecord> TaskRepository::getTasksPagedEfficient(int page, int pageSize, const TaskQueryParams& params, int& totalCount,
+                                                         bool* queryOk)
 {
     totalCount = 0;
+    if (queryOk) *queryOk = true;
 
     if (page < 1 || pageSize < 1) return {};
 
@@ -5025,21 +5364,29 @@ QList<TaskRecord> TaskRepository::getTasksPagedEfficient(int page, int pageSize,
     }
     if (databases.isEmpty()) {
         auto& db = DatabaseManager::instance();
-        if (!db.isConnected()) return {};
+        if (!db.isConnected()) {
+            if (queryOk) *queryOk = false;
+            return {};
+        }
         databases.append(db.getDatabase());
     }
 
-    return getTasksPagedEfficient(page, pageSize, params, totalCount, databases);
+    return getTasksPagedEfficient(page, pageSize, params, totalCount, databases, queryOk);
 }
 
 QList<TaskRecord> TaskRepository::getTasksPagedEfficient(int page, int pageSize, const TaskQueryParams& params,
-                                                         int& totalCount, const QList<QSqlDatabase>& databases)
+                                                         int& totalCount, const QList<QSqlDatabase>& databases,
+                                                         bool* queryOk)
 {
     QList<TaskRecord> result;
     totalCount = 0;
+    if (queryOk) *queryOk = true;
 
     if (page < 1 || pageSize < 1) return result;
-    if (databases.isEmpty()) return result;
+    if (databases.isEmpty()) {
+        if (queryOk) *queryOk = false;
+        return result;
+    }
 
     
     QStringList conditions;
@@ -5057,11 +5404,11 @@ QList<TaskRecord> TaskRepository::getTasksPagedEfficient(int page, int pageSize,
         bindings[":name_pattern"] = QString("%%1%").arg(escapeLikeWildcards(params.namePattern));
     }
     if (params.dateStart.isValid()) {
-        conditions.append("created_at >= :date_start");
+        conditions.append("julianday(created_at, 'utc') >= julianday(:date_start, 'utc')");
         bindings[":date_start"] = params.dateStart.toString(Qt::ISODateWithMs);
     }
     if (params.dateEnd.isValid()) {
-        conditions.append("created_at <= :date_end");
+        conditions.append("julianday(created_at, 'utc') <= julianday(:date_end, 'utc')");
         bindings[":date_end"] = params.dateEnd.toString(Qt::ISODateWithMs);
     }
     if (params.filterByStatus) {
@@ -5088,20 +5435,28 @@ QList<TaskRecord> TaskRepository::getTasksPagedEfficient(int page, int pageSize,
     }
 
     
-    if (params.cachedTotalCount >= 0) {
+    const qint64 requestedOffset = (qint64(page) - 1) * qint64(pageSize);
+    
+    
+    if (params.cachedTotalCount >= 0 && requestedOffset < params.cachedTotalCount) {
         totalCount = params.cachedTotalCount;
     } else {
         QString countSql = QString("SELECT COUNT(*) FROM tasks %1").arg(whereClause);
-        totalCount = countAcrossShards(countSql, bindings, databases);
+        totalCount = countAcrossShards(countSql, bindings, databases, queryOk);
     }
 
     
-    int offset = (page - 1) * pageSize;
+    if (requestedOffset >= totalCount) return result;
+    const int offset = static_cast<int>(requestedOffset);
 
     
     if (databases.size() == 1) {
         const QSqlDatabase& database = databases.first();
-        if (!database.isValid() || !database.isOpen()) return result;
+        if (!database.isValid() || !database.isOpen()) {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: Invalid/closed database in single-shard task page query";
+            return result;
+        }
 
         QString dataSql = QString(
             "SELECT id, name, source_path, destination_paths, "
@@ -5115,10 +5470,15 @@ QList<TaskRecord> TaskRepository::getTasksPagedEfficient(int page, int pageSize,
             "is_deleted, deleted_at, "
             "is_archived, archived_at, "
             "has_file_details, priority "
-            "FROM tasks %1 ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset").arg(whereClause);
+            "FROM tasks %1 ORDER BY julianday(created_at, 'utc') DESC, id DESC LIMIT :limit OFFSET :offset").arg(whereClause);
 
         QSqlQuery query(database);
-        query.prepare(dataSql);
+        if (!query.prepare(dataSql)) {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: Failed to prepare single-shard task page query:"
+                       << query.lastError().text();
+            return result;
+        }
         for (auto it = bindings.constBegin(); it != bindings.constEnd(); ++it) {
             query.bindValue(it.key(), it.value());
         }
@@ -5129,12 +5489,20 @@ QList<TaskRecord> TaskRepository::getTasksPagedEfficient(int page, int pageSize,
             while (query.next()) {
                 result.append(recordFromQuery(query));
             }
+        } else {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: Single-shard task page query failed:"
+                       << query.lastError().text();
         }
         return result;
     }
 
     
-    int fetchLimit = offset + pageSize;
+    
+    
+    int fetchLimit = (params.cachedTotalCount >= 0)
+        ? static_cast<int>(qMin<qint64>(qint64(offset) + qint64(pageSize), qint64(std::numeric_limits<int>::max())))
+        : clampedPageEnd(offset, pageSize, totalCount);
 
     if (offset >= totalCount) {
         qDebug() << "TaskRepository: getTasksPagedEfficient offset" << offset
@@ -5147,20 +5515,35 @@ QList<TaskRecord> TaskRepository::getTasksPagedEfficient(int page, int pageSize,
     
     
     QString dataSql = QString(
-        "SELECT %1 FROM tasks %2 ORDER BY created_at DESC, id DESC LIMIT :limit"
+        "SELECT %1 FROM tasks %2 ORDER BY julianday(created_at, 'utc') DESC, id DESC LIMIT :limit"
     ).arg(TaskColumns::SELECT_ALL, whereClause);
 
     for (const QSqlDatabase& database : databases) {
-        if (!database.isValid() || !database.isOpen()) continue;
+        if (!database.isValid() || !database.isOpen()) {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: Skipping invalid/closed shard in task page query:"
+                       << database.connectionName();
+            continue;
+        }
 
         QSqlQuery query(database);
-        query.prepare(dataSql);
+        if (!query.prepare(dataSql)) {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: Failed to prepare task page query for shard"
+                       << database.connectionName() << ":" << query.lastError().text();
+            continue;
+        }
         for (auto it = bindings.constBegin(); it != bindings.constEnd(); ++it) {
             query.bindValue(it.key(), it.value());
         }
         query.bindValue(":limit", fetchLimit);
 
-        if (!query.exec()) continue;
+        if (!query.exec()) {
+            if (queryOk) *queryOk = false;
+            qWarning() << "TaskRepository: Task page query failed for shard"
+                       << database.connectionName() << ":" << query.lastError().text();
+            continue;
+        }
         while (query.next()) {
             allResults.append(recordFromQuery(query));
         }
@@ -5310,7 +5693,7 @@ QList<TaskRecord> TaskRepository::getAllTasks()
         "is_deleted, deleted_at, "
         "is_archived, archived_at, "
         "has_file_details, priority "
-        "FROM tasks ORDER BY created_at DESC"
+        "FROM tasks ORDER BY julianday(created_at, 'utc') DESC"
     );
 
     for (const QSqlDatabase& database : databases) {
@@ -5325,9 +5708,10 @@ QList<TaskRecord> TaskRepository::getAllTasks()
     return results;
 }
 
-QSet<QString> TaskRepository::getAllTaskIds()
+QSet<QString> TaskRepository::getAllTaskIds(bool* ok)
 {
     QSet<QString> ids;
+    if (ok) *ok = true;
     QList<QSqlDatabase> databases = getDatabasesForCurrentThread();
 
     
@@ -5336,7 +5720,10 @@ QSet<QString> TaskRepository::getAllTaskIds()
     }
     if (databases.isEmpty()) {
         auto& db = DatabaseManager::instance();
-        if (!db.isConnected()) return ids;
+        if (!db.isConnected()) {
+            if (ok) *ok = false;
+            return ids;
+        }
         databases.append(db.getDatabase());
     }
 
@@ -5347,20 +5734,27 @@ QSet<QString> TaskRepository::getAllTaskIds()
     const QString sql = QStringLiteral("SELECT id FROM tasks");
 
     for (const QSqlDatabase& database : databases) {
+        if (!database.isValid() || !database.isOpen()) {
+            if (ok) *ok = false;
+            continue;
+        }
         QSqlQuery query(database);
         if (query.exec(sql)) {
             while (query.next()) {
                 ids.insert(query.value(0).toString());
             }
+        } else {
+            if (ok) *ok = false;
         }
     }
 
     return ids;
 }
 
-QHash<QString, bool> TaskRepository::getAllTaskIdsWithArchiveStatus()
+QHash<QString, bool> TaskRepository::getAllTaskIdsWithArchiveStatus(bool* ok)
 {
     QHash<QString, bool> result;
+    if (ok) *ok = true;
     QList<QSqlDatabase> databases = getDatabasesForCurrentThread();
 
     
@@ -5369,7 +5763,10 @@ QHash<QString, bool> TaskRepository::getAllTaskIdsWithArchiveStatus()
     }
     if (databases.isEmpty()) {
         auto& db = DatabaseManager::instance();
-        if (!db.isConnected()) return result;
+        if (!db.isConnected()) {
+            if (ok) *ok = false;
+            return result;
+        }
         databases.append(db.getDatabase());
     }
 
@@ -5378,11 +5775,17 @@ QHash<QString, bool> TaskRepository::getAllTaskIdsWithArchiveStatus()
     const QString sql = QStringLiteral("SELECT id, is_archived FROM tasks");
 
     for (const QSqlDatabase& database : databases) {
+        if (!database.isValid() || !database.isOpen()) {
+            if (ok) *ok = false;
+            continue;
+        }
         QSqlQuery query(database);
         if (query.exec(sql)) {
             while (query.next()) {
                 result.insert(query.value(0).toString(), query.value(1).toBool());
             }
+        } else {
+            if (ok) *ok = false;
         }
     }
 
@@ -5520,19 +5923,27 @@ void TaskRepository::clearTaskShardCache()
 QList<TaskRecord> TaskRepository::queryAcrossShards(
     const QString& sql,
     const QMap<QString, QVariant>& bindings,
-    const QList<QSqlDatabase>& databases)
+    const QList<QSqlDatabase>& databases,
+    bool* ok)
 {
     QList<TaskRecord> result;
     QSet<QString> seenIds;
+    if (ok) *ok = !databases.isEmpty();
 
     for (QSqlDatabase database : databases) {
         if (!database.isValid() || !database.isOpen()) {
             qWarning() << "TaskRepository: Skipping invalid/closed shard connection:" << database.connectionName();
+            if (ok) *ok = false;
             continue;
         }
 
         QSqlQuery query(database);
-        query.prepare(sql);
+        if (!query.prepare(sql)) {
+            qWarning() << "TaskRepository: Failed to prepare query for shard" << database.connectionName()
+                       << ":" << query.lastError().text();
+            if (ok) *ok = false;
+            continue;
+        }
 
         
         for (auto it = bindings.constBegin(); it != bindings.constEnd(); ++it) {
@@ -5542,6 +5953,7 @@ QList<TaskRecord> TaskRepository::queryAcrossShards(
         if (!query.exec()) {
             qWarning() << "TaskRepository: Failed to query shard" << database.connectionName()
                        << ":" << query.lastError().text();
+            if (ok) *ok = false;
             
             continue;
         }
@@ -5562,8 +5974,10 @@ QList<TaskRecord> TaskRepository::queryAcrossShards(
 int TaskRepository::countAcrossShards(
     const QString& sql,
     const QMap<QString, QVariant>& bindings,
-    const QList<QSqlDatabase>& databases)
+    const QList<QSqlDatabase>& databases,
+    bool* ok)
 {
+    if (ok) *ok = true;
     QString trimmedSql = sql.trimmed();
 
     
@@ -5579,7 +5993,12 @@ int TaskRepository::countAcrossShards(
 
         QSet<QString> uniqueIds;
         for (const QSqlDatabase& database : databases) {
-            if (!database.isValid() || !database.isOpen()) continue;
+            if (!database.isValid() || !database.isOpen()) {
+                if (ok) *ok = false;
+                qWarning() << "countAcrossShards: Skipping invalid/closed shard for COUNT:"
+                           << database.connectionName();
+                continue;
+            }
             QSqlQuery query(database);
             query.prepare(idSql);
             for (auto it = bindings.constBegin(); it != bindings.constEnd(); ++it) {
@@ -5590,6 +6009,7 @@ int TaskRepository::countAcrossShards(
                     uniqueIds.insert(query.value(0).toString());
                 }
             } else {
+                if (ok) *ok = false;
                 qWarning() << "countAcrossShards: Failed to query shard for COUNT:"
                            << QFileInfo(database.databaseName()).fileName()
                            << query.lastError().text();
@@ -5601,7 +6021,12 @@ int TaskRepository::countAcrossShards(
     
     int totalCount = 0;
     for (const QSqlDatabase& database : databases) {
-        if (!database.isValid() || !database.isOpen()) continue;
+        if (!database.isValid() || !database.isOpen()) {
+            if (ok) *ok = false;
+            qWarning() << "countAcrossShards: Skipping invalid/closed shard for non-COUNT query:"
+                       << database.connectionName();
+            continue;
+        }
         QSqlQuery query(database);
         query.prepare(sql);
         for (auto it = bindings.constBegin(); it != bindings.constEnd(); ++it) {
@@ -5610,6 +6035,7 @@ int TaskRepository::countAcrossShards(
         if (query.exec() && query.next()) {
             totalCount += query.value(0).toInt();
         } else {
+            if (ok) *ok = false;
             qWarning() << "countAcrossShards: Failed to query shard for non-COUNT query:"
                        << QFileInfo(database.databaseName()).fileName()
                        << query.lastError().text();
@@ -5624,19 +6050,22 @@ QList<TaskRecord> TaskRepository::getArchivedTasksPaged(int page, int pageSize)
         return QList<TaskRecord>();
     }
 
-    int offset = (page - 1) * pageSize;
+    const qint64 requestedOffset = (qint64(page) - 1) * qint64(pageSize);
+    const int archivedTotal = getArchivedTaskCount();
+    if (requestedOffset >= archivedTotal) return QList<TaskRecord>();
+    const int offset = static_cast<int>(requestedOffset);
 
     
     
     
     
-    int fetchLimit = offset + pageSize;
+    const int fetchLimit = clampedPageEnd(offset, pageSize, archivedTotal);
 
     QString sql = QString(
         
         
         "SELECT %1 FROM tasks WHERE is_deleted = 0 AND is_archived = 1 "
-        "ORDER BY created_at DESC, id DESC LIMIT :limit"
+        "ORDER BY julianday(created_at, 'utc') DESC, id DESC LIMIT :limit"
     ).arg(TaskColumns::SELECT_ALL);
 
     QMap<QString, QVariant> bindings;
@@ -5656,7 +6085,7 @@ QList<TaskRecord> TaskRepository::getArchivedTasksPaged(int page, int pageSize)
     QList<TaskRecord> merged = queryAcrossShards(sql, bindings, databases);
 
     
-    int sortLimit = qMin(merged.size(), offset + pageSize);
+    int sortLimit = qMin(merged.size(), fetchLimit);
     if (sortLimit > 0) {
         std::partial_sort(merged.begin(), merged.begin() + sortLimit,
                           merged.end(), [](const TaskRecord& a, const TaskRecord& b) {
@@ -5669,7 +6098,7 @@ QList<TaskRecord> TaskRepository::getArchivedTasksPaged(int page, int pageSize)
 
     
     QList<TaskRecord> result;
-    int endIndex = qMin(offset + pageSize, merged.size());
+    int endIndex = qMin(fetchLimit, merged.size());
     for (int i = offset; i < endIndex; ++i) {
         result.append(merged[i]);
     }
@@ -5765,7 +6194,7 @@ QList<FileRecord> TaskRepository::getPrimaryFileRecords(const QString& taskId)
                destination_path, created_date
         FROM file_records
         WHERE task_id = :task_id AND (subtask_id IS NULL OR subtask_id = '' OR subtask_id = '0')
-        ORDER BY file_name ASC
+        ORDER BY file_name ASC, rowid
         LIMIT :max_records
     )";
 
@@ -5790,7 +6219,8 @@ QList<FileRecord> TaskRepository::getPrimaryFileRecords(const QString& taskId)
 
     if (databases.size() > 1) {
         std::sort(result.begin(), result.end(), [](const FileRecord& a, const FileRecord& b) {
-            return a.fileName.compare(b.fileName, Qt::CaseInsensitive) < 0;
+            
+            return a.fileName != b.fileName ? (a.fileName < b.fileName) : (a.filePath < b.filePath);
         });
     }
 
@@ -5802,9 +6232,10 @@ QList<FileRecord> TaskRepository::getPrimaryFileRecords(const QString& taskId)
     return result;
 }
 
-QMap<QString, SubTaskTimeRecord> TaskRepository::getSubTaskTimeRecords(const QString& taskId)
+QMap<QString, SubTaskTimeRecord> TaskRepository::getSubTaskTimeRecords(const QString& taskId, bool* ok)
 {
     QMap<QString, SubTaskTimeRecord> result;
+    if (ok) *ok = false;
     
     
     if (taskId.isEmpty()) {
@@ -5835,16 +6266,26 @@ QMap<QString, SubTaskTimeRecord> TaskRepository::getSubTaskTimeRecords(const QSt
         WHERE task_id = :task_id
     )";
 
+    if (ok) *ok = true;
     for (const QSqlDatabase& database : databases) {
-        if (!database.isValid() || !database.isOpen()) continue;
+        if (!database.isValid() || !database.isOpen()) {
+            if (ok) *ok = false;
+            continue;
+        }
 
         QSqlQuery query(database);
-        query.prepare(sql);
+        if (!query.prepare(sql)) {
+            qWarning() << "TaskRepository: Failed to prepare subtask time query in shard"
+                       << database.connectionName() << ":" << query.lastError().text();
+            if (ok) *ok = false;
+            continue;
+        }
         query.bindValue(":task_id", taskId);
 
         if (!query.exec()) {
             qWarning() << "TaskRepository: Failed to query subtask time records in shard"
                        << database.connectionName() << ":" << query.lastError().text();
+            if (ok) *ok = false;
             continue;
         }
 
@@ -5890,6 +6331,15 @@ int TaskRepository::saveSubTaskTimeBatch(const QString& taskId, const QMap<QStri
         database = db.getDatabase();
     }
 
+    
+    
+    for (auto it = records.constBegin(); it != records.constEnd(); ++it) {
+        if (it.key().trimmed().isEmpty()) {
+            qWarning() << "TaskRepository: saveSubTaskTimeBatch rejected an empty subtask ID for task:" << taskId;
+            return 0;
+        }
+    }
+
     int saved = 0;
     TransactionGuard guard(database, 3, 200);
     if (!guard.isActive()) {
@@ -5913,7 +6363,7 @@ int TaskRepository::saveSubTaskTimeBatch(const QString& taskId, const QMap<QStri
 
     for (auto it = records.constBegin(); it != records.constEnd(); ++it) {
         query.bindValue(":task_id", taskId);
-        query.bindValue(":subtask_id", it.value().subTaskId);
+        query.bindValue(":subtask_id", it.key().trimmed());
         query.bindValue(":started_at", it.value().startTime.isValid() ? it.value().startTime.toString(Qt::ISODateWithMs) : QVariant());
         query.bindValue(":completed_at", it.value().endTime.isValid() ? it.value().endTime.toString(Qt::ISODateWithMs) : QVariant());
         query.bindValue(":duration_ms", it.value().durationMs);
@@ -6049,16 +6499,19 @@ QMap<QString, int> TaskRepository::getFileFormatDistributionSQL(const QString& t
     query.bindValue(":task_id", taskId);
     if (query.exec()) {
         while (query.next()) {
-            distribution[query.value(0).toString()] = query.value(1).toInt();
+            
+            
+            distribution[query.value(0).toString()] += query.value(1).toInt();
         }
     }
 
     return distribution;
 }
 
-QMap<QString, QMap<QString, int>> TaskRepository::getFileFormatDistributionBatch(const QStringList& taskIds)
+QMap<QString, QMap<QString, int>> TaskRepository::getFileFormatDistributionBatch(const QStringList& taskIds, bool* ok)
 {
     QMap<QString, QMap<QString, int>> result;
+    if (ok) *ok = true;
     if (taskIds.isEmpty()) return result;
 
     auto& sm = ShardManager::instance();
@@ -6071,7 +6524,10 @@ QMap<QString, QMap<QString, int>> TaskRepository::getFileFormatDistributionBatch
     }
     if (databases.isEmpty()) {
         auto& db = DatabaseManager::instance();
-        if (!db.isConnected()) return result;
+        if (!db.isConnected()) {
+            if (ok) *ok = false;
+            return result;
+        }
         databases.append(db.getDatabase());
     }
 
@@ -6111,6 +6567,8 @@ QMap<QString, QMap<QString, int>> TaskRepository::getFileFormatDistributionBatch
             } else {
                 qWarning() << "TaskRepository: Failed to batch query format distribution:"
                            << query.lastError().text();
+                
+                if (ok) *ok = false;
             }
         }
     }

@@ -257,6 +257,15 @@ QStringList SchemaVersionManager::getBasePragmaStatements(bool isNewDatabase) co
     QStringList statements;
 
     
+    
+    
+    if (isNewDatabase) {
+        statements << "PRAGMA page_size = 8192";
+        
+        statements << "PRAGMA auto_vacuum = INCREMENTAL";
+    }
+
+    
     statements << "PRAGMA foreign_keys = ON";
 
     
@@ -270,13 +279,6 @@ QStringList SchemaVersionManager::getBasePragmaStatements(bool isNewDatabase) co
 
     
     statements << "PRAGMA temp_store = MEMORY";
-
-    
-    if (isNewDatabase) {
-        statements << "PRAGMA page_size = 8192";
-        
-        statements << "PRAGMA auto_vacuum = INCREMENTAL";
-    }
 
     
     statements << "PRAGMA mmap_size = 268435456";
@@ -329,6 +331,32 @@ QStringList SchemaVersionManager::getShardPragmaStatements(bool isActive, bool i
 
 int SchemaVersionManager::getCurrentVersion(QSqlDatabase& db) const
 {
+    
+    
+    {
+        QSqlQuery metaQuery(db);
+        metaQuery.prepare(QStringLiteral("SELECT type FROM sqlite_master WHERE name = 'schema_version'"));
+        if (metaQuery.exec() && metaQuery.next()) {
+            const QString objType = metaQuery.value(0).toString();
+            if (objType.compare(QStringLiteral("table"), Qt::CaseInsensitive) != 0) {
+                qWarning() << "SchemaVersionManager: schema_version exists but is not a table:" << objType;
+                return -1;
+            }
+            QSqlQuery colQuery(db);
+            if (!colQuery.exec(QStringLiteral("PRAGMA table_info(schema_version)"))) return -1;
+            bool hasVersionCol = false;
+            while (colQuery.next()) {
+                if (colQuery.value(1).toString().compare(QStringLiteral("version"), Qt::CaseInsensitive) == 0) {
+                    hasVersionCol = true;
+                    break;
+                }
+            }
+            if (!hasVersionCol) {
+                qWarning() << "SchemaVersionManager: schema_version table has no version column";
+                return -1;
+            }
+        }
+    }
     QSqlQuery query(db);
     if (!query.exec("SELECT MAX(version) FROM schema_version")) {
         qWarning() << "SchemaVersionManager: Failed to query current version from"
@@ -337,8 +365,14 @@ int SchemaVersionManager::getCurrentVersion(QSqlDatabase& db) const
     }
     if (query.next()) {
         bool ok = false;
-        int version = query.value(0).toInt(&ok);
-        return ok ? version : 0;
+        
+        
+        const qlonglong version = query.value(0).toLongLong(&ok);
+        if (!ok) return 0;
+        if (version < 0 || version > std::numeric_limits<int>::max()) {
+            return std::numeric_limits<int>::max();
+        }
+        return static_cast<int>(version);
     }
     return 0;
 }
@@ -760,14 +794,28 @@ bool SchemaVersionManager::backupDatabaseFiles(QSqlDatabase& db, QString& error)
     const QString filePath = db.databaseName();
     if (filePath.isEmpty()) return true;
 
+    
+    
+    
+    
+    {
+        QSqlQuery checkpoint(db);
+        if (checkpoint.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")) && checkpoint.next()
+            && checkpoint.value(0).toInt() != 0) {
+            error = tr("Database is busy, please try again later.");
+            return false;
+        }
+    }
+
     for (const QString& suffix : { QString(), QStringLiteral("-wal"), QStringLiteral("-shm") }) {
         const QString source = filePath + suffix;
         const QString backup = source + QStringLiteral(".bak");
-        if (!QFileInfo::exists(source)) continue;
+        
         if (QFileInfo::exists(backup) && !QFile::remove(backup)) {
             error = tr("Failed to back up database file: %1").arg(QFileInfo(backup).fileName());
             return false;
         }
+        if (!QFileInfo::exists(source)) continue;
         if (!QFile::copy(source, backup)) {
             error = tr("Failed to back up database file: %1").arg(QFileInfo(backup).fileName());
             return false;
@@ -787,12 +835,9 @@ qint64 SchemaVersionManager::countForeignKeyViolations(QSqlDatabase& db)
 
 void SchemaVersionManager::reportProgress(const QString& message)
 {
+    
+    
     emit upgradeProgress(message);
-    
-    
-    if (QThread::currentThread() == thread()) {
-        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-    }
 }
 
 void SchemaVersionManager::setUpgradeProgressCallback(UpgradeProgressCallback callback)
@@ -915,10 +960,49 @@ bool SchemaVersionManager::rebuildTable(QSqlDatabase& db, const TableSchema& tar
     }
 
     
+    
+    
+    
+    qint64 oldSequence = -1;
+    {
+        
+        QSqlQuery query(db);
+        query.prepare(QStringLiteral(
+            "SELECT seq FROM main.sqlite_sequence WHERE name = ?"));
+        query.addBindValue(target.name);
+        if (query.exec() && query.next()) {
+            oldSequence = query.value(0).toLongLong();
+        }
+    }
+
+    
     if (!execStatement(db, QStringLiteral("DROP TABLE ") + oldName, &error)) return false;
     if (!execStatement(db, QStringLiteral("ALTER TABLE ") + newName + QStringLiteral(" RENAME TO ") + oldName, &error)) return false;
     for (const IndexDef& index : target.indexes) {
         if (!execStatement(db, index.createSql, &error)) return false;
+    }
+
+    if (oldSequence >= 0) {
+        
+        QSqlQuery query(db);
+        query.prepare(QStringLiteral("UPDATE main.sqlite_sequence SET seq = ? WHERE name = ? AND seq < ?"));
+        query.addBindValue(oldSequence);
+        query.addBindValue(target.name);
+        query.addBindValue(oldSequence);
+        if (!query.exec()) {
+            error = query.lastError().text();
+            return false;
+        }
+        if (query.numRowsAffected() == 0) {
+            QSqlQuery insertQuery(db);
+            insertQuery.prepare(QStringLiteral("INSERT INTO main.sqlite_sequence (name, seq) VALUES (?, ?)"));
+            insertQuery.addBindValue(target.name);
+            insertQuery.addBindValue(oldSequence);
+            if (!insertQuery.exec()) {
+                error = insertQuery.lastError().text();
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -1096,6 +1180,11 @@ bool SchemaVersionManager::upgradeSchema(QSqlDatabase& db, const QList<TableSche
 bool SchemaVersionManager::checkAndUpgrade(QSqlDatabase& db, DatabaseType type)
 {
     int currentVersion = getCurrentVersion(db);
+    if (currentVersion < 0) {
+        qWarning() << "SchemaVersionManager: schema_version structure is invalid in" << db.connectionName();
+        emit upgradeError(type, 0, tr("Database version table (schema_version) is corrupted or not a table."));
+        return false;
+    }
 
     
     
@@ -1141,17 +1230,72 @@ bool SchemaVersionManager::checkAndUpgrade(QSqlDatabase& db, DatabaseType type)
                            [](const TableDiff& tableDiff) { return tableDiff.createTable; });
         if (fresh) {
             ok = initializeFreshDatabase(db, type);
-            if (!ok) error = tr("Failed to initialize the database.");
+            
+            
+            
+            if (ok && !pendingScripts.isEmpty()) {
+                ok = db.transaction();
+                if (!ok) error = db.lastError().text();
+                for (const MigrationScript& script : pendingScripts) {
+                    for (const QString& sql : script.sqlStatements) {
+                        if (sql.trimmed().isEmpty()) continue;
+                        QSqlQuery query(db);
+                        if (!query.exec(sql)) {
+                            error = query.lastError().text();
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+                }
+                if (ok) {
+                    QSqlQuery clearQuery(db);
+                    if (!clearQuery.exec(QStringLiteral("DELETE FROM schema_version"))) {
+                        error = clearQuery.lastError().text();
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    ok = insertVersionRecord(db, latestVersion, pendingScripts.last().description);
+                    if (!ok) error = db.lastError().text();
+                }
+                if (ok) {
+                    ok = db.commit();
+                    if (!ok) error = db.lastError().text();
+                }
+                if (!ok) {
+                    db.rollback();
+                }
+            }
+            if (!ok && error.isEmpty()) error = tr("Failed to initialize the database.");
         } else if (upToDate && currentVersion == latestVersion) {
             
             return true;
         
-        } else if (!ensureVersionTable(db, type)) {
-            error = tr("Failed to initialize the database.");
-        } else if (upgradeSchema(db, target, diff, pendingScripts, currentVersion, latestVersion, error)) {
-            ok = true;
-            if (currentVersion != latestVersion) {
-                emit upgradeCompleted(type, currentVersion, latestVersion);
+        } else {
+            bool versionTableExisted = false;
+            {
+                QSqlQuery existsQuery(db);
+                if (existsQuery.exec(QStringLiteral(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"))) {
+                    versionTableExisted = existsQuery.next();
+                }
+            }
+            if (!ensureVersionTable(db, type)) {
+                error = tr("Database version table (schema_version) has an invalid structure (missing columns).");
+            } else if (upgradeSchema(db, target, diff, pendingScripts, currentVersion, latestVersion, error)) {
+                ok = true;
+                if (currentVersion != latestVersion) {
+                    emit upgradeCompleted(type, currentVersion, latestVersion);
+                }
+            } else if (!versionTableExisted) {
+                
+                
+                QSqlQuery dropQuery(db);
+                if (!dropQuery.exec(QStringLiteral("DROP TABLE schema_version"))) {
+                    qWarning() << "SchemaVersionManager: Failed to remove the version table after a failed upgrade:"
+                               << dropQuery.lastError().text();
+                }
             }
         }
     }
@@ -1201,17 +1345,96 @@ bool SchemaVersionManager::checkAndUpgradeBatch(const QList<QSqlDatabase>& datab
     }
 
     
-    bool allSuccess = true;
+    
+    const int latestVersion = getLatestVersion(type);
+    QList<TableSchema> target;
+    QSqlDatabase schemaDb = databases.first();
+    if (!readTargetSchema(schemaDb, type, target)) return false;
+    QStringList backups(databases.size());
+    auto cleanupBackup = [](const QString& mainBackup) {
+        QString base = mainBackup;
+        base.chop(QStringLiteral(".batchbak").size());
+        for (const QString& suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")}) {
+            QFile::remove(base + suffix + QStringLiteral(".batchbak"));
+        }
+    };
     for (int i = 0; i < databases.size(); ++i) {
         QSqlDatabase db = databases[i];
-        if (!checkAndUpgrade(db, type)) {
-            qWarning() << "SchemaVersionManager: Migration failed for shard" << db.connectionName();
-            allSuccess = false;
-            
+        SchemaDiff diff;
+        const bool needsUpgrade = versions[i] != latestVersion || !isSchemaUpToDate(db, target, diff);
+        if (!needsUpgrade) continue;
+        QString error;
+        if (!backupDatabaseFiles(db, error)) {
+            for (const QString& backup : backups) {
+                if (!backup.isEmpty()) cleanupBackup(backup);
+            }
+            return false;
         }
+        bool batchBackupReady = true;
+        for (const QString& suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")}) {
+            const QString source = db.databaseName() + suffix + QStringLiteral(".bak");
+            if (!QFileInfo::exists(source)) continue;
+            const QString batchBackup = db.databaseName() + suffix + QStringLiteral(".batchbak");
+            if (QFileInfo::exists(batchBackup) && !QFile::remove(batchBackup)) {
+                batchBackupReady = false;
+                break;
+            }
+            if (!QFile::rename(source, batchBackup)) {
+                batchBackupReady = false;
+                break;
+            }
+        }
+        if (!batchBackupReady) {
+            for (const QString& backup : backups) {
+                if (!backup.isEmpty()) cleanupBackup(backup);
+            }
+            return false;
+        }
+        backups[i] = db.databaseName() + QStringLiteral(".batchbak");
     }
 
-    return allSuccess;
+    auto restoreBackup = [](QSqlDatabase& db, const QString& mainBackup) {
+        if (!QFileInfo::exists(mainBackup)) return false;
+        const QString filePath = db.databaseName();
+        db.close();
+        for (const QString& suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")}) {
+            const QString backup = filePath + suffix + QStringLiteral(".batchbak");
+            const QString target = filePath + suffix;
+            if (QFileInfo::exists(backup)) {
+                
+                if (QFileInfo::exists(target) && !QFile::remove(target)) return false;
+                if (!QFile::copy(backup, target)) return false;
+            } else if (!suffix.isEmpty()) {
+                QFile::remove(target); 
+            }
+        }
+        return db.open();
+    };
+
+    
+    for (int i = 0; i < databases.size(); ++i) {
+        QSqlDatabase db = databases[i];
+        if (checkAndUpgrade(db, type)) continue;
+
+        qWarning() << "SchemaVersionManager: Migration failed for shard" << db.connectionName()
+                   << "; rolling back the batch";
+        for (int j = 0; j < backups.size(); ++j) {
+            if (backups[j].isEmpty()) continue;
+            QSqlDatabase restoreDb = databases[j];
+            if (restoreBackup(restoreDb, backups[j])) {
+                cleanupBackup(backups[j]);
+            } else {
+                qCritical() << "SchemaVersionManager: Failed to restore batch backup (preserved):"
+                            << backups[j];
+            }
+        }
+        return false;
+    }
+
+    for (const QString& backup : backups) {
+        if (!backup.isEmpty()) cleanupBackup(backup);
+    }
+    return true;
 }
 
 void SchemaVersionManager::registerMigration(DatabaseType type, const MigrationScript& script)

@@ -11,6 +11,7 @@
 #include <QNetworkInterface>
 #include <QStorageInfo>
 #include <QCryptographicHash>
+#include <QRegularExpression>
 #include <QDebug>
 #include "databasemanager.h"
 
@@ -47,7 +48,10 @@ void HardwareFingerprint::initialize()
     DatabaseManager& db = DatabaseManager::instance();
     if (db.isConnected()) {
         QString stored = db.loadSetting("machine_fingerprint");
-        if (stored.length() >= 32) {
+        
+        
+        static const QRegularExpression hexHash(QStringLiteral("^[0-9a-f]{32,}$"));
+        if (hexHash.match(stored).hasMatch()) {
             m_fingerprint = stored.left(8);
             m_fullFingerprint = stored.left(32);
             m_initialized = true;
@@ -84,8 +88,12 @@ void HardwareFingerprint::initialize()
     }
 
     
+    
     if (db.isConnected()) {
-        db.saveSetting("machine_fingerprint", m_fullFingerprint);
+        if (!db.saveSetting("machine_fingerprint", m_fullFingerprint)) {
+            qWarning() << "HardwareFingerprint: Failed to persist fingerprint to database";
+            return;
+        }
         qDebug() << "HardwareFingerprint: Generated and persisted to database";
     } else {
         qWarning() << "HardwareFingerprint: DB unavailable, fingerprint not persisted";

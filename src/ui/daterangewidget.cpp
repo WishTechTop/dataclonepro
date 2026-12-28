@@ -62,6 +62,9 @@ void DateRangeWidget::setStartDate(const QDate& date)
     
     if (m_endEdit->date() < m_startEdit->date())
         m_endEdit->setDate(m_startEdit->date());
+    
+    if (m_maxDaysRange > 0 && m_startEdit->date().daysTo(m_endEdit->date()) > m_maxDaysRange)
+        m_endEdit->setDate(m_startEdit->date().addDays(m_maxDaysRange));
     m_updating = false;
 }
 
@@ -73,16 +76,31 @@ void DateRangeWidget::setEndDate(const QDate& date)
     
     if (m_startEdit->date() > m_endEdit->date())
         m_startEdit->setDate(m_endEdit->date());
+    
+    if (m_maxDaysRange > 0 && m_startEdit->date().daysTo(m_endEdit->date()) > m_maxDaysRange)
+        m_startEdit->setDate(m_endEdit->date().addDays(-m_maxDaysRange));
     m_updating = false;
 }
 
 void DateRangeWidget::setDateRange(const QDate& start, const QDate& end)
 {
     m_updating = true;
-    m_startEdit->setDate(start);
-    m_endEdit->setDate(end);
+    
+    if (start > end) {
+        m_startEdit->setDate(end);
+        m_endEdit->setDate(start);
+    } else {
+        m_startEdit->setDate(start);
+        m_endEdit->setDate(end);
+    }
+    if (m_maxDaysRange > 0) {
+        const QDate minStart = m_endEdit->date().addDays(-m_maxDaysRange);
+        if (m_startEdit->date() < minStart)
+            m_startEdit->setDate(minStart);
+    }
+    resetEditConstraints();
     m_updating = false;
-    emit dateRangeChanged(start, end);
+    emit dateRangeChanged(m_startEdit->date(), m_endEdit->date());
 }
 
 void DateRangeWidget::setMinimumStartDate(const QDate& date)
@@ -95,11 +113,22 @@ void DateRangeWidget::setMinimumStartDate(const QDate& date)
 void DateRangeWidget::setMaximumEndDate(const QDate& date)
 {
     m_globalMaxDate = date;
-    m_startEdit->setMaximumDate(date);
-    m_endEdit->setMaximumDate(date);
+    
+    
+    resetEditConstraints();
 }
 
-void DateRangeWidget::setMaxDaysRange(int days) { m_maxDaysRange = days; }
+void DateRangeWidget::setMaxDaysRange(int days)
+{
+    m_maxDaysRange = days;
+    
+    if (m_maxDaysRange > 0 && m_startEdit->date().daysTo(m_endEdit->date()) > m_maxDaysRange) {
+        m_updating = true;
+        m_startEdit->setDate(m_endEdit->date().addDays(-m_maxDaysRange));
+        m_updating = false;
+        emit dateRangeChanged(m_startEdit->date(), m_endEdit->date());
+    }
+}
 
 void DateRangeWidget::setDisplayFormat(const QString& format)
 {
@@ -121,6 +150,15 @@ void DateRangeWidget::resetEditConstraints()
     if (m_globalMaxDate.isValid()) {
         m_startEdit->setMaximumDate(m_globalMaxDate);
         m_endEdit->setMaximumDate(m_globalMaxDate);
+    }
+    else {
+        
+        m_startEdit->setMaximumDate(QDate(9999, 12, 31));
+        m_endEdit->setMaximumDate(QDate(9999, 12, 31));
+    }
+    
+    for (const auto& sync : m_calendarNavSyncers) {
+        sync();
     }
 }
 
@@ -224,14 +262,13 @@ void DateRangeWidget::updateMonthComboForYear(QComboBox* monthCombo, QCalendarWi
 
 static bool isMonthEnabled(int month, int year, const QDate& globalMaxDate)
 {
-    QDate today = QDate::currentDate();
+    
+    
     if (globalMaxDate.isValid()) {
         if (year > globalMaxDate.year() ||
             (year == globalMaxDate.year() && month > globalMaxDate.month())) {
             return false;
         }
-    } else if (year > today.year() || (year == today.year() && month > today.month())) {
-        return false;
     }
     return true;
 }
@@ -373,68 +410,82 @@ void DateRangeWidget::customizeCalendarNavigation(QCalendarWidget* cal)
     navLayout->addStretch();
 
     
+    
+    
+    const auto syncNavigationControls = [this, cal, yearSpin, monthBtn, monthMenu, yearPrevBtn, yearNextBtn]() {
+        const QDate minDate = cal->minimumDate();
+        const QDate maxDate = cal->maximumDate();
+        const QDate pageStart(cal->yearShown(), cal->monthShown(), 1);
+        if (maxDate.isValid() && pageStart > maxDate) {
+            cal->setCurrentPage(maxDate.year(), maxDate.month());  
+            return;
+        }
+        if (minDate.isValid() && pageStart.addMonths(1) <= minDate) {
+            cal->setCurrentPage(minDate.year(), minDate.month());
+            return;
+        }
+        const int year = cal->yearShown();
+        const int month = cal->monthShown();
+        yearSpin->blockSignals(true);
+        yearSpin->setValue(year);
+        yearSpin->blockSignals(false);
+        monthBtn->setText(QString("%1").arg(month, 2, 10, QChar('0')));
+        for (QAction* action : monthMenu->actions()) {
+            action->setEnabled(isMonthEnabled(action->data().toInt(), year, m_globalMaxDate));
+        }
+        
+        yearPrevBtn->setEnabled(QDate(year - 1, month, 1).addMonths(1) > minDate);
+        yearNextBtn->setEnabled(QDate(year + 1, month, 1) <= maxDate);
+        updateDisabledDateFormats(cal, minDate, maxDate);
+    };
+    
+    m_calendarNavSyncers.append(syncNavigationControls);
+
+    
     connect(yearPrevBtn, &QToolButton::clicked, cal,
-        [yearSpin]() {
+        [yearSpin, syncNavigationControls]() {
             int year = yearSpin->value() - 1;
             if (year < 1900) return;
             yearSpin->setValue(year);
+            syncNavigationControls();
         });
 
     
     connect(yearNextBtn, &QToolButton::clicked, cal,
-        [yearSpin]() {
+        [yearSpin, syncNavigationControls]() {
             int year = yearSpin->value() + 1;
             if (year > 2100) return;
             yearSpin->setValue(year);
+            syncNavigationControls();
         });
 
     
     connect(yearSpin, QOverload<int>::of(&QSpinBox::valueChanged), cal,
-        [this, cal, monthBtn, monthMenu, yearSpin](int year) {
+        [cal, monthBtn, yearSpin, syncNavigationControls](int year) {
             int month = monthBtn->text().toInt();
             if (month < 1) month = 1;
             cal->setCurrentPage(year, month);
-            
-            for (QAction* action : monthMenu->actions()) {
-                int m = action->data().toInt();
-                action->setEnabled(isMonthEnabled(m, year, m_globalMaxDate));
-            }
-            updateDisabledDateFormats(cal, cal->minimumDate(), cal->maximumDate());
+            syncNavigationControls();
         });
 
     
     connect(monthMenu, &QMenu::triggered, cal,
-        [cal, monthBtn, yearSpin](QAction* action) {
+        [cal, monthBtn, yearSpin, syncNavigationControls](QAction* action) {
             int month = action->data().toInt();
             if (month < 1) return;
             monthBtn->setText(QString("%1").arg(month, 2, 10, QChar('0')));
             cal->setCurrentPage(yearSpin->value(), month);
+            syncNavigationControls();
         });
 
     
     connect(cal, &QCalendarWidget::currentPageChanged, cal,
-        [this, yearSpin, monthBtn, monthMenu, cal, yearPrevBtn, yearNextBtn](int year, int month) {
-            yearSpin->blockSignals(true);
-            yearSpin->setValue(year);
-            yearSpin->blockSignals(false);
-
-            monthBtn->setText(QString("%1").arg(month, 2, 10, QChar('0')));
-            
-            for (QAction* action : monthMenu->actions()) {
-                int m = action->data().toInt();
-                action->setEnabled(isMonthEnabled(m, year, m_globalMaxDate));
-            }
-
-            
-            yearPrevBtn->setEnabled(year > 1900);
-            yearNextBtn->setEnabled(year < 2100);
-
-            updateDisabledDateFormats(cal, cal->minimumDate(), cal->maximumDate());
+        [syncNavigationControls](int, int) {
+            syncNavigationControls();
         });
 
     
-    yearPrevBtn->setEnabled(cal->yearShown() > 1900);
-    yearNextBtn->setEnabled(cal->yearShown() < 2100);
+    syncNavigationControls();
 }
 
 void DateRangeWidget::applyCalendarStyle(QDateEdit* dateEdit)

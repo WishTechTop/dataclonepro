@@ -364,7 +364,11 @@ DeviceInfo MacOSDeviceMonitor::getDeviceInfo(const QString& devicePath) const
         return d->devices[devicePath];
     }
 
-    return extractDeviceInfo(devicePath);
+    
+    
+    DeviceInfo info = extractDeviceInfo(devicePath);
+    d->devices.insert(devicePath, info);
+    return info;
 }
 
 QMap<QString, DeviceInfo> MacOSDeviceMonitor::getAllDevices() const

@@ -4,15 +4,32 @@
  */
 
 #include "copyspeedcalculator.h"
+#include <QTimeZone>
 #include <QtGlobal>
 #include <QDebug>
 #include <QMutexLocker>
+#include <cmath>
+#include <limits>
+
+namespace {
+qint64 calculateRemainingMsSaturated(qint64 remainingBytes, double speedMBps)
+{
+    const double remainingMB = remainingBytes / (1024.0 * 1024.0);
+    const double remainingMs = (remainingMB / speedMBps) * 1000.0;
+    const qint64 maxMs = (std::numeric_limits<qint64>::max)();
+    if (!std::isfinite(remainingMs) || remainingMs >= static_cast<double>(maxMs)) {
+        return maxMs;
+    }
+    return static_cast<qint64>(remainingMs);
+}
+}
 
 CopySpeedCalculator::CopySpeedCalculator(QObject* parent)
     : QObject(parent)
     , m_alpha(DEFAULT_ALPHA)
     , m_currentSpeedMBps(0.0)
     , m_totalBytes(0.0)
+    , m_startBytesCopied(0)
     , m_startTimestamp(0)
     , m_lastTimestamp(0)
     , m_lastBytesCopied(0)
@@ -41,6 +58,7 @@ void CopySpeedCalculator::reset()
     QMutexLocker locker(&m_mutex);
     m_currentSpeedMBps = 0.0;
     m_totalBytes = 0.0;
+    m_startBytesCopied = 0;
     m_startTimestamp = 0;
     m_lastTimestamp = 0;
     m_lastBytesCopied = 0;
@@ -65,6 +83,7 @@ void CopySpeedCalculator::addDataPoint(qint64 bytesCopied, qint64 timestamp)
 
     if (!m_hasData) {
         m_startTimestamp = timestamp;
+        m_startBytesCopied = bytesCopied;
         m_lastTimestamp = timestamp;
         m_lastBytesCopied = bytesCopied;
         m_hasData = true;
@@ -129,7 +148,8 @@ double CopySpeedCalculator::getAverageSpeedMBps() const
         return 0.0;
     }
 
-    return (m_totalBytes / (1024.0 * 1024.0)) / (totalTimeMs / 1000.0);
+    const double bytesSinceStart = m_totalBytes - static_cast<double>(m_startBytesCopied);
+    return (bytesSinceStart / (1024.0 * 1024.0)) / (totalTimeMs / 1000.0);
 }
 
 qint64 CopySpeedCalculator::estimateRemainingMs(qint64 remainingBytes) const
@@ -139,10 +159,7 @@ qint64 CopySpeedCalculator::estimateRemainingMs(qint64 remainingBytes) const
         return -1;
     }
 
-    double remainingMB = remainingBytes / (1024.0 * 1024.0);
-    double timeSeconds = remainingMB / m_currentSpeedMBps;
-
-    return static_cast<qint64>(timeSeconds * 1000.0);
+    return calculateRemainingMsSaturated(remainingBytes, m_currentSpeedMBps);
 }
 
 QDateTime CopySpeedCalculator::estimateEndTime(qint64 remainingBytes) const
@@ -152,11 +169,16 @@ QDateTime CopySpeedCalculator::estimateEndTime(qint64 remainingBytes) const
         return QDateTime();
     }
 
-    double remainingMB = remainingBytes / (1024.0 * 1024.0);
-    double timeSeconds = remainingMB / m_currentSpeedMBps;
-    qint64 remainingMs = static_cast<qint64>(timeSeconds * 1000.0);
+    const qint64 remainingMs = calculateRemainingMsSaturated(remainingBytes, m_currentSpeedMBps);
 
-    return QDateTime::currentDateTime().addMSecs(remainingMs);
+    
+    
+    const QDateTime now = QDateTime::currentDateTime();
+    const QDateTime maxIsoTime(QDate(9999, 12, 31), QTime(23, 59, 59), now.timeZone());
+    qint64 maxDeltaMs = now.msecsTo(maxIsoTime);
+    if (maxDeltaMs < 0) maxDeltaMs = 0;
+    const qint64 safeDeltaMs = qMin(remainingMs, maxDeltaMs);
+    return now.addMSecs(safeDeltaMs);
 }
 
 bool CopySpeedCalculator::hasValidSpeed() const

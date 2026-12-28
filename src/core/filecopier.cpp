@@ -21,7 +21,9 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QDirIterator>
+#include <QRegularExpression>
 #include <QThread>
+#include <QScopeGuard>
 #include <QThreadPool>
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -30,6 +32,7 @@
 #include <QtConcurrent>
 #include <vector>
 #include <limits>
+#include <cstdio>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -91,18 +94,213 @@ bool isSameOrInside(const QString& childIn, const QString& parentIn)
 }
 
 
+#ifdef Q_OS_WIN
+
+
+QString finalPhysicalPath(const QString& existingPath)
+{
+    const std::wstring native = QDir::toNativeSeparators(existingPath).toStdWString();
+    HANDLE handle = CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        wchar_t buffer[32768];
+        const DWORD length = GetFinalPathNameByHandleW(
+            handle, buffer, 32768, VOLUME_NAME_DOS | FILE_NAME_NORMALIZED);
+        CloseHandle(handle);
+        if (length > 0 && length < 32768) {
+            QString result = QDir::fromNativeSeparators(QString::fromWCharArray(buffer, length));
+            if (result.startsWith(QLatin1String("//?/UNC/"), Qt::CaseInsensitive)) {
+                return QStringLiteral("//") + QDir::cleanPath(result.mid(8));
+            }
+            if (result.startsWith(QLatin1String("//?/"), Qt::CaseInsensitive)) {
+                return QDir::cleanPath(result.mid(4));
+            }
+            return QDir::cleanPath(result);
+        }
+    }
+    
+    wchar_t buffer[32768];
+    const DWORD length = GetLongPathNameW(native.c_str(), buffer, 32768);
+    if (length > 0 && length < 32768) {
+        return QDir::cleanPath(QDir::fromNativeSeparators(QString::fromWCharArray(buffer, length)));
+    }
+    return QString();
+}
 
 
 
-QString resolvePathWithLinks(const QString& path)
+
+QString win32NormalizedPath(const QString& path)
+{
+    const QString p = QDir::fromNativeSeparators(path);
+    if (p.startsWith(QLatin1String("//?/")) || p.startsWith(QLatin1String("//./"))) {
+        return QDir::cleanPath(p);
+    }
+    const std::wstring native = QDir::toNativeSeparators(p).toStdWString();
+    static thread_local std::wstring buffer(32768, L'\0');
+    const DWORD length = GetFullPathNameW(native.c_str(), static_cast<DWORD>(buffer.size()),
+                                          &buffer[0], nullptr);
+    if (length == 0 || length >= buffer.size()) {
+        return QDir::cleanPath(p);
+    }
+    return QDir::cleanPath(QDir::fromNativeSeparators(QString::fromWCharArray(buffer.data(), static_cast<int>(length))));
+}
+
+
+
+QString localAdminShareToDrivePath(const QString& path)
+{
+    static const QRegularExpression pattern(
+        QStringLiteral("^[/\\\\]{2}([^/\\\\]+)[/\\\\]([A-Za-z])\\$([/\\\\].*)?$"));
+    const QRegularExpressionMatch match = pattern.match(path);
+    if (!match.hasMatch()) return path;
+
+    static const QString localComputerName = []() {
+        wchar_t buffer[MAX_COMPUTERNAME_LENGTH + 1] = {};
+        DWORD size = sizeof(buffer) / sizeof(buffer[0]);
+        if (!GetComputerNameW(buffer, &size)) return QString();
+        return QString::fromWCharArray(buffer, static_cast<int>(size)).toUpper();
+    }();
+    const QString host = match.captured(1).toUpper();
+    if (!localComputerName.isEmpty() && host != localComputerName && host != QLatin1String("LOCALHOST")) {
+        return path;
+    }
+    return match.captured(2).toUpper() + QLatin1String(":/") + match.captured(3);
+}
+
+
+QString stripExtendedPathPrefix(const QString& path)
+{
+    if (path.startsWith(QLatin1String("//?/UNC/"), Qt::CaseInsensitive)) {
+        return QStringLiteral("//") + path.mid(8);
+    }
+    if (path.startsWith(QLatin1String("//?/"), Qt::CaseInsensitive)) {
+        return path.mid(4);
+    }
+    return path;
+}
+
+#ifdef Q_OS_WIN
+
+
+
+
+QString volumeGuidPathToMountPoint(const QString& path)
+{
+    const QString native = QDir::toNativeSeparators(path);
+    static const QLatin1String prefix("\\\\?\\Volume{");
+    if (!native.startsWith(prefix, Qt::CaseInsensitive)) return QString();
+    const int close = native.indexOf(QLatin1Char('}'), prefix.size());
+    if (close < 0 || close + 1 >= native.size() || native.at(close + 1) != QLatin1Char('\\')) return QString();
+
+    
+    const std::wstring volumeName = native.left(close + 2).toStdWString();
+    const QString remainder = QDir::fromNativeSeparators(native.mid(close + 2));
+
+    wchar_t buffer[1024] = {};
+    DWORD returnLen = 0;
+    if (!GetVolumePathNamesForVolumeNameW(volumeName.c_str(), buffer, 1024, &returnLen) || buffer[0] == L'\0') {
+        return QString();
+    }
+    
+    QString mount = QDir::fromNativeSeparators(QString::fromWCharArray(buffer));
+    if (mount.endsWith(QLatin1Char('/'))) mount.chop(1);
+    return QDir::cleanPath(mount + QLatin1Char('/') + remainder);
+}
+#endif
+
+
+
+bool entryExists(const QString& path)
+{
+    const QFileInfo info(path);
+    return info.exists() || info.isSymLink() || info.isJunction();
+}
+
+#ifndef FILE_CS_FLAG_CASE_SENSITIVE_DIR
+#define FILE_CS_FLAG_CASE_SENSITIVE_DIR 0x1
+#endif
+
+
+bool isCaseSensitiveDirectory(const QString& path)
+{
+    QString existing = QDir::cleanPath(QDir::fromNativeSeparators(path));
+    while (!QFileInfo::exists(existing)) {
+        const QString parent = QFileInfo(existing).absolutePath();
+        if (parent == existing) break;
+        existing = parent;
+    }
+    const std::wstring native = QDir::toNativeSeparators(existing).toStdWString();
+    const HANDLE handle = CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    FILE_CASE_SENSITIVE_INFO info{};
+    const BOOL ok = GetFileInformationByHandleEx(handle, FileCaseSensitiveInfo, &info, sizeof(info));    CloseHandle(handle);
+    return ok && (info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) != 0;
+}
+#endif
+
+
+
+
+QString resolvePathWithLinks(const QString& path, int depth = 0)
 {
     const QString p = QDir::cleanPath(QDir::fromNativeSeparators(path));
     const QString absolute = QDir::fromNativeSeparators(QFileInfo(p).absoluteFilePath());
+    constexpr int MAX_LINK_DEPTH = 40;
+    if (depth >= MAX_LINK_DEPTH) return absolute;
 
+#ifdef Q_OS_WIN
+    
+    
+    
+    QString existing = win32NormalizedPath(localAdminShareToDrivePath(absolute));
+    QStringList missing;
+    while (!entryExists(existing)) {
+        const QFileInfo info(existing);
+        const QString parent = info.absolutePath();
+        if (parent == existing) break;
+        missing.prepend(info.fileName());
+        existing = parent;
+    }
+    
+    
+    
+    const QFileInfo existingInfo(existing);
+    if ((existingInfo.isSymLink() || existingInfo.isJunction()) && depth < MAX_LINK_DEPTH) {
+        QString target = stripExtendedPathPrefix(QDir::fromNativeSeparators(
+            existingInfo.isJunction() ? existingInfo.junctionTarget() : existingInfo.symLinkTarget()));
+        if (!target.isEmpty()) {
+            
+            if (!QDir::isAbsolutePath(target)) {
+                target = QDir::cleanPath(existingInfo.absolutePath() + QLatin1Char('/') + target);
+            }
+            const QString rest = missing.join(QLatin1Char('/'));
+            return resolvePathWithLinks(target + (rest.isEmpty() ? QString() : QLatin1Char('/') + rest),
+                                         depth + 1);
+        }
+    }
+    QString resolved = finalPhysicalPath(existing);
+    if (resolved.isEmpty()) {
+        const QString canonical = QFileInfo(existing).canonicalFilePath();
+        resolved = canonical.isEmpty() ? existing : QDir::cleanPath(QDir::fromNativeSeparators(canonical));
+    }
+    for (const QString& part : missing) {
+        resolved += QLatin1Char('/') + part;
+    }
+    return QDir::cleanPath(resolved);
+#else
     
     QString current;
     QStringList parts;
-    if (absolute.size() >= 2 && absolute.at(1) == QLatin1Char(':')) {
+    if (absolute.startsWith(QLatin1String("//"))) {
+        const QStringList uncParts = absolute.mid(2).split(QLatin1Char('/'), Qt::SkipEmptyParts);
+        if (uncParts.size() < 2) return absolute;
+        current = QStringLiteral("//") + uncParts[0] + QLatin1Char('/') + uncParts[1] + QLatin1Char('/');
+        parts = uncParts.mid(2);
+    } else if (absolute.size() >= 2 && absolute.at(1) == QLatin1Char(':')) {
         current = absolute.left(2) + QLatin1Char('/');           
         parts = absolute.mid(current.size()).split('/', Qt::SkipEmptyParts);
     } else {
@@ -110,8 +308,8 @@ QString resolvePathWithLinks(const QString& path)
         parts = absolute.mid(1).split('/', Qt::SkipEmptyParts);
     }
 
-    for (const QString& part : parts) {
-        QString next = current + part;
+    for (int i = 0; i < parts.size(); ++i) {
+        QString next = current + parts[i];
         const QFileInfo info(next);
         QString target;
         if (info.isSymLink())
@@ -121,7 +319,11 @@ QString resolvePathWithLinks(const QString& path)
         if (!target.isEmpty()) {
             target = QDir::cleanPath(QDir::fromNativeSeparators(target));
             
-            next = QDir::isAbsolutePath(target) ? target : QDir::cleanPath(current + QLatin1Char('/') + target);
+            if (!QDir::isAbsolutePath(target))
+                target = QDir::cleanPath(current + target);
+            const QString remaining = parts.mid(i + 1).join(QLatin1Char('/'));
+            if (!remaining.isEmpty()) target += QLatin1Char('/') + remaining;
+            return resolvePathWithLinks(target, depth + 1);
         }
         current = next.endsWith(QLatin1Char('/')) ? next : next + QLatin1Char('/');
     }
@@ -137,6 +339,7 @@ QString resolvePathWithLinks(const QString& path)
             current = QDir::cleanPath(QDir::fromNativeSeparators(canonical));
     }
     return current;
+#endif
 }
 
 
@@ -178,56 +381,108 @@ bool isSameFileEntry(const QString& pathA, const QString& pathB)
 
 constexpr const char* DEST_TEMP_SUFFIX = ".dataclone_tmp";
 
+
+bool replaceDestinationFile(const QString& writePath, const QString& dest)
+{
+    const QFileInfo destInfo(dest);
+    
+    if (!destInfo.isSymLink() && !destInfo.isWritable()) {
+        QFile::setPermissions(dest, QFile::permissions(dest) | QFile::WriteOwner);
+    }
+#ifdef Q_OS_WIN
+    
+    
+    return MoveFileExW(reinterpret_cast<LPCWSTR>(DiskUtils::toWin32ExtendedPath(writePath).utf16()),
+                       reinterpret_cast<LPCWSTR>(DiskUtils::toWin32ExtendedPath(dest).utf16()),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return ::rename(QFile::encodeName(writePath).constData(),
+                    QFile::encodeName(dest).constData()) == 0;
+#endif
+}
+
   
 class DestWriteTarget
 {
 public:
-    DestWriteTarget(const QString& dest, qint64 fileSize)
+    DestWriteTarget(const QString& dest, qint64 fileSize,
+                    const QSet<QString>& plannedDestPaths)
         : m_dest(dest), m_writePath(dest)
     {
         const QFileInfo info(dest);
-        if (!info.exists() || info.isDir() || info.isSymLink()) return;
+        
+        
+        if (!info.isSymLink() && (!info.exists() || info.isDir())) return;
 
         const QStorageInfo storage(info.absolutePath());
         if (storage.isValid() && storage.bytesAvailable() < fileSize + 16LL * 1024 * 1024) {
+            m_error = true;
             return;
         }
-        m_writePath = dest + DEST_TEMP_SUFFIX;
-        m_useTemp = true;
+
+        for (int sequence = 0; ; ++sequence) {
+            QString candidate = dest + DEST_TEMP_SUFFIX;
+            if (sequence > 0) candidate += QLatin1Char('.') + QString::number(sequence);
+            if (plannedDestPaths.contains(QDir::cleanPath(candidate))) continue;
+            
+            
+            const QFileInfo candidateInfo(candidate);
+            if (candidateInfo.exists() || candidateInfo.isSymLink()) continue;
+            m_writePath = candidate;
+            m_useTemp = true;
+            return;
+        }
     }
 
     const QString& writePath() const { return m_writePath; }
     bool useTemp() const { return m_useTemp; }
+    bool hasError() const { return m_error; }
 
+    
     
     void inheritPermissions() const
     {
-        if (m_useTemp) QFile::setPermissions(m_writePath, QFile::permissions(m_dest) | QFile::WriteOwner);
+        if (m_useTemp && QFileInfo(m_dest).exists()) {
+            QFile::setPermissions(m_writePath, QFile::permissions(m_dest) | QFile::WriteOwner);
+        }
     }
 
     
     bool commit()
     {
         if (!m_useTemp) return true;
-        m_useTemp = false;
-
-        
-        if (!QFileInfo(m_dest).isWritable()) {
-            QFile::setPermissions(m_dest, QFile::permissions(m_dest) | QFile::WriteOwner);
-        }
-        if (QFile::rename(m_writePath, m_dest)) {
+        if (replaceDestinationFile(m_writePath, m_dest)) {
+            m_useTemp = false;
             return true;
         }
-        
-        const bool replaced = QFile::remove(m_dest) && QFile::rename(m_writePath, m_dest);
-        if (!replaced) QFile::remove(m_writePath);
-        return replaced;
+        return false;
+    }
+
+    
+    void discard(bool keepDirect = false)
+    {
+        if (m_useTemp) {
+            QFile::remove(m_writePath);
+            m_useTemp = false;
+        } else if (!keepDirect) {
+            QFile::remove(m_dest);
+        }
+    }
+
+    
+    void discardTemporary()
+    {
+        if (m_useTemp) {
+            QFile::remove(m_writePath);
+            m_useTemp = false;
+        }
     }
 
 private:
     QString m_dest;
     QString m_writePath;
     bool m_useTemp = false;
+    bool m_error = false;
 };
 } 
 
@@ -240,7 +495,7 @@ FileCopier::FileCopier(const CopyConfig& config, QObject *parent)
     , m_totalBytes(0)
     , m_validator(new ChecksumValidator(config.checksumAlgorithm, this))
 {
-    m_validator->setCancelCheck([this]() { return isCancelled(); });
+    m_validator->setCancelCheck([this]() { return !waitIfPaused(); });
     
     
     
@@ -310,9 +565,31 @@ void FileCopier::waitForFinished(int timeoutMs)
 
 void FileCopier::start()
 {
+    
+    if (m_starting.exchange(true, std::memory_order_acq_rel)) {
+        qWarning() << "FileCopier::start: copy is already starting, ignoring";
+        return;
+    }
     if (m_copyFuture.isRunning()) {
+        m_starting.store(false, std::memory_order_release);
         qWarning() << "FileCopier::start: copy is already running, ignoring";
         return;
+    }
+    
+    {
+        bool needRebuild;
+        {
+            QMutexLocker locker(&m_progressMutex);
+            needRebuild = !m_sourceFiles.isEmpty() &&
+                (m_destFileProgressList.size() != m_config.destinationPaths.size() ||
+                 m_filePathToIndex.size() != m_sourceFiles.size());
+        }
+        if (needRebuild) {
+            initializeDestProgressLists();
+            qint64 total = 0;
+            for (const FileInfo& info : m_sourceFiles) total += info.size;
+            m_totalBytes = total;
+        }
     }
     m_cancelled.storeRelease(0);
     m_paused.storeRelease(0);
@@ -334,9 +611,18 @@ void FileCopier::start()
     m_copyFuture = QtConcurrent::run([safeThis]() {
         if (!safeThis) return;
 
+        try {
+        auto cleanupGuard = qScopeGuard([safeThis]() {
+            if (!safeThis) return;
+            QMutexLocker locker(&safeThis->m_progressMutex);
+            safeThis->m_perDestBuffers.clear();
+            safeThis->m_speedCalculators.clear();
+        });
         
         
         if (!safeThis->validateDestinationPaths()) {
+            
+            if (!safeThis->waitIfPaused()) return;
             QMetaObject::invokeMethod(safeThis.data(), [safeThis]() {
                 if (!safeThis) return;
                 emit safeThis->completed(false);
@@ -359,12 +645,17 @@ void FileCopier::start()
         
         
         
+        
+        
+        safeThis->detectDestinationPathConflicts();
+
         bool hasScanError;
         {
             QMutexLocker locker(&safeThis->m_progressMutex);
             hasScanError = !safeThis->m_scanError.isEmpty();
         }
         if (hasScanError) {
+            if (!safeThis->waitIfPaused()) return;
             QMetaObject::invokeMethod(safeThis.data(), [safeThis]() {
                 if (!safeThis) return;
                 emit safeThis->completed(false);
@@ -373,6 +664,7 @@ void FileCopier::start()
         }
 
         if (safeThis->m_sourceFiles.isEmpty()) {
+            if (!safeThis->waitIfPaused()) return;
             QMetaObject::invokeMethod(safeThis.data(), [safeThis]() {
                 if (!safeThis) return;
                 if (!safeThis->m_scanError.isEmpty()) {
@@ -438,7 +730,10 @@ void FileCopier::start()
                 safeThis->copyToDestination(i, safeThis->m_config.destinationPaths[i]);
                 
                 if (!safeThis) return;
-                safeThis->emitSubTaskCompleted(i);
+                
+                if (!safeThis->m_cancelled.loadAcquire()) {
+                    safeThis->emitSubTaskCompleted(i);
+                }
                 
                 bool hasSkipped = false;
                 bool hasFailed = false;
@@ -469,7 +764,9 @@ void FileCopier::start()
         
         if (!safeThis) return;
         
-        if (success && !safeThis->m_cancelled.loadAcquire() && safeThis->m_continueScanning) {
+        
+        
+        if (!safeThis->m_cancelled.loadAcquire() && safeThis->m_continueScanning) {
             
             
             if (!safeThis->continueScanningAndCopy()) {
@@ -489,13 +786,8 @@ void FileCopier::start()
         if (!safeThis) return;
         
         
+        if (!safeThis->waitIfPaused()) return;
         
-        {
-            QMutexLocker locker(&safeThis->m_progressMutex);
-            safeThis->m_perDestBuffers.clear();
-            safeThis->m_speedCalculators.clear();
-        }
-
         if (!safeThis->m_cancelled.loadAcquire()) {
             QMetaObject::invokeMethod(safeThis.data(), [safeThis, success]() {
                 if (!safeThis || safeThis->m_cancelled.loadAcquire()) return;
@@ -503,7 +795,36 @@ void FileCopier::start()
                 emit safeThis->completed(success && !safeThis->m_cancelled.loadAcquire());
             }, Qt::QueuedConnection);
         }
+        } catch (const std::exception& e) {
+            qWarning() << "FileCopier: background copy raised an exception:" << e.what();
+            if (!safeThis || safeThis->m_cancelled.loadAcquire()) return;
+            QMetaObject::invokeMethod(safeThis.data(), [safeThis]() {
+                if (!safeThis || safeThis->m_cancelled.loadAcquire()) return;
+                emit safeThis->completed(false);
+            }, Qt::QueuedConnection);
+        } catch (...) {
+            qWarning() << "FileCopier: background copy raised an unknown exception";
+            if (!safeThis || safeThis->m_cancelled.loadAcquire()) return;
+            QMetaObject::invokeMethod(safeThis.data(), [safeThis]() {
+                if (!safeThis || safeThis->m_cancelled.loadAcquire()) return;
+                emit safeThis->completed(false);
+            }, Qt::QueuedConnection);
+        }
     });
+    m_starting.store(false, std::memory_order_release);
+}
+
+bool FileCopier::waitIfPaused()
+{
+    if (!m_paused.loadAcquire()) {
+        return !m_cancelled.loadAcquire();
+    }
+
+    QMutexLocker pauseLocker(&m_pauseMutex);
+    while (m_paused.loadAcquire() && !m_cancelled.loadAcquire()) {
+        m_pauseCondition.wait(&m_pauseMutex, 100);
+    }
+    return !m_cancelled.loadAcquire();
 }
 
 void FileCopier::pause()
@@ -607,6 +928,22 @@ bool FileCopier::pathOverlapsSource(const QString& sourcePath, const QString& pa
     return isSameOrInside(target, source) || isSameOrInside(source, target);
 }
 
+bool FileCopier::pathsResolveToSameLocation(const QString& pathA, const QString& pathB)
+{
+    if (pathA.isEmpty() || pathB.isEmpty()) return false;
+    const QString a = resolvePathWithLinks(pathA);
+    const QString b = resolvePathWithLinks(pathB);
+    return isSameOrInside(a, b) && isSameOrInside(b, a);
+}
+
+bool FileCopier::pathsAreNested(const QString& pathA, const QString& pathB)
+{
+    if (pathA.isEmpty() || pathB.isEmpty()) return false;
+    const QString a = resolvePathWithLinks(pathA);
+    const QString b = resolvePathWithLinks(pathB);
+    return isSameOrInside(a, b) || isSameOrInside(b, a);
+}
+
 
 bool FileCopier::destResolvesIntoSource(const QString& destFile, QString& resolvedPath)
 {
@@ -659,14 +996,84 @@ bool FileCopier::rejectDestInsideSource(int destIndex, int rowIndex, const QStri
 
 bool FileCopier::validateDestinationPaths()
 {
+#ifdef Q_OS_WIN
+    
+    
+    {
+        bool volumePathsResolved = true;
+        for (int i = 0; i < m_config.destinationPaths.size(); ++i) {
+            const QString destPath = m_config.destinationPaths.at(i);
+            if (!QDir::toNativeSeparators(destPath).startsWith(QLatin1String("\\\\?\\Volume{"), Qt::CaseInsensitive)) continue;
+            const QString mounted = volumeGuidPathToMountPoint(destPath);
+            if (mounted.isEmpty()) {
+                QMutexLocker locker(&m_progressMutex);
+                m_scanError = tr("Destination volume has no drive letter or mount point: %1").arg(destPath);
+                volumePathsResolved = false;
+                break;
+            }
+            m_config.destinationPaths[i] = mounted;
+        }
+        if (volumePathsResolved &&
+            QDir::toNativeSeparators(m_config.sourcePath).startsWith(QLatin1String("\\\\?\\Volume{"), Qt::CaseInsensitive)) {
+            const QString mounted = volumeGuidPathToMountPoint(m_config.sourcePath);
+            if (mounted.isEmpty()) {
+                QMutexLocker locker(&m_progressMutex);
+                m_scanError = tr("Source volume has no drive letter or mount point: %1").arg(m_config.sourcePath);
+                volumePathsResolved = false;
+            } else {
+                m_config.sourcePath = mounted;
+            }
+        }
+        
+        if (volumePathsResolved) {
+            const QString srcNative = QDir::toNativeSeparators(m_config.sourcePath);
+            if (srcNative.startsWith(QStringLiteral("\\\\.\\")) && srcNative.length() >= 6
+                && srcNative.at(4).isLetter() && srcNative.at(5) == QLatin1Char(':')) {
+                m_config.sourcePath = srcNative.mid(4);
+            }
+            for (int i = 0; i < m_config.destinationPaths.size(); ++i) {
+                const QString dNative = QDir::toNativeSeparators(m_config.destinationPaths.at(i));
+                if (dNative.startsWith(QStringLiteral("\\\\.\\")) && dNative.length() >= 6
+                    && dNative.at(4).isLetter() && dNative.at(5) == QLatin1Char(':')) {
+                    m_config.destinationPaths[i] = dNative.mid(4);
+                }
+            }
+        }
+        if (!volumePathsResolved) {
+            qWarning() << "FileCopier:" << m_scanError;
+            return false;
+        }
+    }
+#endif
+
     const QFileInfo sourceInfo(m_config.sourcePath);
     
     const QString source = resolvePathWithLinks(m_config.sourcePath);
     m_sourcePathForCompare = source;
     m_destDirCanonicalCache.clear();
 
+    QStringList resolvedDestinations;
     for (const QString& destPath : m_config.destinationPaths) {
         const QString dest = resolvePathWithLinks(destPath);
+        for (const QString& previous : resolvedDestinations) {
+            if (pathsResolveToSameLocation(previous, dest)) {
+                QMutexLocker locker(&m_progressMutex);
+                m_scanError = tr("Destination paths must not resolve to the same location: %1").arg(destPath);
+                qWarning() << "FileCopier:" << m_scanError;
+                return false;
+            }
+        }
+        
+        
+        for (const QString& previous : resolvedDestinations) {
+            if (pathsAreNested(previous, dest)) {
+                QMutexLocker locker(&m_progressMutex);
+                m_scanError = tr("Destination paths must not be nested: %1").arg(destPath);
+                qWarning() << "FileCopier:" << m_scanError;
+                return false;
+            }
+        }
+        resolvedDestinations.append(dest);
         bool overlaps = isSameOrInside(dest, source)      
                      || isSameOrInside(source, dest);     
         
@@ -706,7 +1113,15 @@ void FileCopier::scanSourceFiles()
     }
 
     for (const QString& destPath : m_config.destinationPaths) {
-        QStorageInfo storage(destPath);
+        
+        
+        QString storagePath = QDir::cleanPath(QFileInfo(destPath).absoluteFilePath());
+        while (!QFileInfo::exists(storagePath)) {
+            const QString parent = QFileInfo(storagePath).absolutePath();
+            if (parent == storagePath) break;
+            storagePath = parent;
+        }
+        QStorageInfo storage(storagePath);
         storage.refresh();
         if (!storage.isValid() || !storage.isReady()) {
             QString displayName = storage.isValid() ? storage.rootPath() : destPath;
@@ -724,7 +1139,13 @@ void FileCopier::scanSourceFiles()
             }
         }
     }
+
     
+    
+    if (!validateDestinationPaths()) {
+        return;
+    }
+
     QList<FileInfo> scannedFiles;
     qint64 scannedBytes = 0;
     
@@ -738,9 +1159,16 @@ void FileCopier::scanSourceFiles()
         scannedFiles.append(info);
         scannedBytes += info.size;
     } else if (sourceInfo.isDir()) {
+        QString unreadableDir;
+        if (!DiskUtils::isDirectoryTreeReadable(m_config.sourcePath, &unreadableDir)) {
+            QMutexLocker locker(&m_progressMutex);
+            m_scanError = tr("Cannot enumerate source directory: %1").arg(unreadableDir);
+            qWarning() << "FileCopier:" << m_scanError;
+            return;
+        }
         QDirIterator it(m_config.sourcePath, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
         while (it.hasNext()) {
-            if (m_cancelled.loadAcquire()) {
+            if (!waitIfPaused()) {
                 return;
             }
             it.next();
@@ -754,6 +1182,15 @@ void FileCopier::scanSourceFiles()
             info.modifiedDate = fileInfo.lastModified();
             scannedFiles.append(info);
             scannedBytes += info.size;
+        }
+        
+        
+        QString postScanUnreadableDir;
+        if (!DiskUtils::isDirectoryTreeReadable(m_config.sourcePath, &postScanUnreadableDir)) {
+            QMutexLocker locker(&m_progressMutex);
+            m_scanError = tr("Cannot completely enumerate source directory: %1").arg(postScanUnreadableDir);
+            qWarning() << "FileCopier:" << m_scanError;
+            return;
         }
     } else {
         qWarning() << "FileCopier: Source path is neither file nor directory:" << m_config.sourcePath;
@@ -781,18 +1218,12 @@ void FileCopier::scanSourceFiles()
     
     
     
-    for (const QString& destPath : m_config.destinationPaths) {
-        qint64 availableBytes = DiskUtils::getAvailableSpace(destPath);
-        if (availableBytes >= 0 && scannedBytes > availableBytes) {
-            QString errMsg = tr("Insufficient disk space on %1: required %2 MB, available %3 MB")
-                .arg(destPath)
-                .arg(scannedBytes / (1024 * 1024))
-                .arg(availableBytes / (1024 * 1024));
+    {
+        const QString errMsg = diskSpaceError(scannedFiles);
+        if (!errMsg.isEmpty()) {
             qWarning() << "FileCopier:" << errMsg;
-            {
-                QMutexLocker locker(&m_progressMutex);
-                m_scanError = errMsg;
-            }
+            QMutexLocker locker(&m_progressMutex);
+            m_scanError = errMsg;
             return;
         }
     }
@@ -813,12 +1244,17 @@ void FileCopier::initializeDestProgressLists()
     
     QMutexLocker locker(&m_progressMutex);
 
+    
+    m_filePathToIndex.clear();
     m_filePathToIndex.reserve(m_sourceFiles.size());
+    m_plannedDestPaths.clear();
     for (int destIdx = 0; destIdx < m_config.destinationPaths.size(); ++destIdx) {
         QList<FileProgress> progressList;
         progressList.reserve(m_sourceFiles.size());
         for (int i = 0; i < m_sourceFiles.size(); ++i) {
             const FileInfo& info = m_sourceFiles[i];
+            m_plannedDestPaths.insert(QDir::cleanPath(
+                QDir(m_config.destinationPaths[destIdx]).filePath(calculateRelativePath(info.filePath))));
             FileProgress progress;
             progress.filePath = info.filePath;
             progress.fileName = info.fileName;
@@ -843,20 +1279,125 @@ void FileCopier::initializeDestProgressLists()
     }
 }
 
+bool FileCopier::detectDestinationPathConflicts()
+{
+#ifdef Q_OS_WIN
+    QMutexLocker locker(&m_progressMutex);
+    if (!m_scanError.isEmpty()) return false;
+
+    
+    const bool caseSensitiveSource = isCaseSensitiveDirectory(m_config.sourcePath);
+    const auto isSameSourceFile = [caseSensitiveSource](const QString& a, const QString& b) {
+        return a.compare(b, caseSensitiveSource ? Qt::CaseSensitive : Qt::CaseInsensitive) == 0;
+    };
+
+    for (int destIdx = 0; destIdx < m_config.destinationPaths.size(); ++destIdx) {
+        const QString destRoot = m_config.destinationPaths[destIdx];
+        
+        const bool caseSensitive = isCaseSensitiveDirectory(destRoot);
+        QHash<QString, QString> firstSourceByKey;
+        for (const FileInfo& info : m_sourceFiles) {
+            const QString destPath = QDir::cleanPath(QDir(destRoot).filePath(calculateRelativePath(info.filePath)));
+            QString key = destPath.normalized(QString::NormalizationForm_C);
+            if (!caseSensitive) key = key.toCaseFolded();
+            const auto it = firstSourceByKey.constFind(key);
+            
+            
+            if (it != firstSourceByKey.constEnd() && !isSameSourceFile(it.value(), info.filePath)) {
+                m_scanError = tr("Multiple source files map to the same destination path: '%1' and '%2'")
+                                 .arg(it.value(), info.filePath);
+                qWarning() << "FileCopier:" << m_scanError;
+                return true;
+            }
+            firstSourceByKey.insert(key, info.filePath);
+        }
+    }
+#else
+    Q_UNUSED(m_scanError);
+#endif
+    return false;
+}
+
+QString FileCopier::diskSpaceError(const QList<FileInfo>& files) const
+{
+    const QFileInfo sourceInfo(m_config.sourcePath);
+    
+    QHash<QString, qint64> requiredByVolume;
+    QHash<QString, QString> volumeRootByKey;
+
+    for (const QString& destPath : m_config.destinationPaths) {
+        qint64 required = 0;
+        if (!m_config.skipIdenticalFiles) {
+            for (const FileInfo& info : files) {
+                required += qMax<qint64>(info.size, 0);
+            }
+        } else {
+            for (const FileInfo& info : files) {
+                
+                
+                
+                const QString destFile = sourceInfo.isFile()
+                    ? QDir(destPath).filePath(info.fileName)
+                    : QDir(destPath).filePath(calculateRelativePath(info.filePath));
+                const QFileInfo destInfo(destFile);
+                bool skippable = destInfo.isFile() && destInfo.size() == info.size;
+                if (skippable && m_config.checksumAlgorithm == ChecksumAlgorithm::FileSize
+                    && qAbs(info.modifiedDate.toMSecsSinceEpoch() - destInfo.lastModified().toMSecsSinceEpoch()) > 2000) {
+                    skippable = false;
+                }
+                if (!skippable) {
+                    required += qMax<qint64>(info.size, 0);
+                }
+            }
+        }
+
+        
+        QString storagePath = QDir::cleanPath(QFileInfo(destPath).absoluteFilePath());
+        while (!QFileInfo::exists(storagePath)) {
+            const QString parent = QFileInfo(storagePath).absolutePath();
+            if (parent == storagePath) break;
+            storagePath = parent;
+        }
+        QStorageInfo storage(storagePath);
+        storage.refresh();
+        if (!storage.isValid() || !storage.isReady()) continue;
+        const QString key = QDir::cleanPath(storage.rootPath()).toCaseFolded();
+        requiredByVolume[key] += required;
+        volumeRootByKey.insert(key, QDir::cleanPath(storage.rootPath()));
+    }
+
+    for (auto it = requiredByVolume.constBegin(); it != requiredByVolume.constEnd(); ++it) {
+        const QString& rootPath = volumeRootByKey[it.key()];
+        const qint64 availableBytes = DiskUtils::getAvailableSpace(rootPath);
+        if (availableBytes >= 0 && it.value() > availableBytes) {
+            return tr("Insufficient disk space on %1: required %2 MB, available %3 MB")
+                .arg(rootPath)
+                .arg(it.value() / (1024 * 1024))
+                .arg(availableBytes / (1024 * 1024));
+        }
+    }
+    return QString();
+}
+
 void FileCopier::setPreScannedFiles(const QList<FileInfo>& files, qint64 totalBytes)
 {
     m_sourceFiles = files;
+    
+    
+    for (FileInfo& info : m_sourceFiles) {
+        if (QFileInfo(info.filePath).isRelative()) {
+            info.filePath = QFileInfo(info.filePath).absoluteFilePath();
+        }
+    }
     m_totalBytes = totalBytes;
 
     
     
-    for (const QString& destPath : m_config.destinationPaths) {
-        qint64 availableBytes = DiskUtils::getAvailableSpace(destPath);
-        if (availableBytes >= 0 && m_totalBytes > availableBytes) {
-            QString errMsg = tr("Insufficient disk space on %1: required %2 MB, available %3 MB")
-                .arg(destPath)
-                .arg(m_totalBytes / (1024 * 1024))
-                .arg(availableBytes / (1024 * 1024));
+    
+    
+    {
+        const QString errMsg = diskSpaceError(files);
+        if (!errMsg.isEmpty()) {
             qWarning() << "FileCopier:" << errMsg;
             QMutexLocker locker(&m_progressMutex);
             m_scanError = errMsg;
@@ -885,6 +1426,16 @@ bool FileCopier::continueScanningAndCopy()
     
     
     
+#ifdef Q_OS_WIN
+    const bool caseSensitiveSource = isCaseSensitiveDirectory(m_config.sourcePath);
+#else
+    const bool caseSensitiveSource = true;
+#endif
+    const auto scannedPathKey = [caseSensitiveSource](const QString& filePath) {
+        QString key = QDir::cleanPath(QFileInfo(filePath).absoluteFilePath())
+                         .normalized(QString::NormalizationForm_C);
+        return caseSensitiveSource ? key : key.toCaseFolded();
+    };
     QSet<QString> scannedPaths;
     {
         QMutexLocker locker(&m_progressMutex);
@@ -892,7 +1443,7 @@ bool FileCopier::continueScanningAndCopy()
             return true;
         }
         for (const FileInfo& info : m_sourceFiles) {
-            scannedPaths.insert(QDir::cleanPath(info.filePath));
+            scannedPaths.insert(scannedPathKey(info.filePath));
         }
     }
     
@@ -906,18 +1457,24 @@ bool FileCopier::continueScanningAndCopy()
         return true;
     }
     
+    QString unreadableDir;
+    if (!DiskUtils::isDirectoryTreeReadable(m_config.sourcePath, &unreadableDir)) {
+        QMutexLocker locker(&m_progressMutex);
+        m_scanError = tr("Cannot enumerate source directory: %1").arg(unreadableDir);
+        qWarning() << "FileCopier:" << m_scanError;
+        return false;
+    }
     QDirIterator it(m_config.sourcePath, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
     while (it.hasNext()) {
-        if (m_cancelled.loadAcquire()) {
+        if (!waitIfPaused()) {
             return true;  
         }
         
         it.next();
         const QFileInfo& fileInfo = it.fileInfo();
-        QString cleanPath = QDir::cleanPath(fileInfo.absoluteFilePath());
+
         
-        
-        if (scannedPaths.contains(cleanPath)) {
+        if (scannedPaths.contains(scannedPathKey(fileInfo.absoluteFilePath()))) {
             continue;
         }
         
@@ -930,8 +1487,17 @@ bool FileCopier::continueScanningAndCopy()
         additionalFiles.append(info);
         additionalBytes += info.size;
     }
-    
+
+    QString postScanUnreadableDir;
+    if (!DiskUtils::isDirectoryTreeReadable(m_config.sourcePath, &postScanUnreadableDir)) {
+        QMutexLocker locker(&m_progressMutex);
+        m_scanError = tr("Cannot completely enumerate source directory: %1").arg(postScanUnreadableDir);
+        qWarning() << "FileCopier:" << m_scanError;
+        return false;
+    }
+
     if (additionalFiles.isEmpty() || m_cancelled.loadAcquire()) {
+        (void)waitIfPaused();
         return true;
     }
     
@@ -952,6 +1518,10 @@ bool FileCopier::continueScanningAndCopy()
         
         
         for (int destIdx = 0; destIdx < m_config.destinationPaths.size(); ++destIdx) {
+            for (const FileInfo& info : additionalFiles) {
+                m_plannedDestPaths.insert(QDir::cleanPath(
+                    QDir(m_config.destinationPaths[destIdx]).filePath(calculateRelativePath(info.filePath))));
+            }
             if (!m_destFileProgressList.contains(destIdx)) continue;
             
             for (int i = 0; i < additionalFiles.size(); ++i) {
@@ -959,6 +1529,7 @@ bool FileCopier::continueScanningAndCopy()
                 FileProgress progress;
                 progress.filePath = info.filePath;
                 progress.fileName = info.fileName;
+                progress.format = info.extension;
                 progress.size = info.size;
                 progress.status = FileStatus::Pending;
                 progress.checksumType = m_config.checksumAlgorithm;
@@ -1018,6 +1589,8 @@ bool FileCopier::continueScanningAndCopy()
                     QMutexLocker locker(&m_progressMutex);
                     if (m_destFileProgressList.contains(destIdx) && globalIndex < m_destFileProgressList[destIdx].size()) {
                         m_destFileProgressList[destIdx][globalIndex].status = FileStatus::Failed;
+                        m_destFileProgressList[destIdx][globalIndex].errorMessage =
+                            tr("Unsafe source or destination path: %1").arg(relativePath);
                     }
                 }
                 appendOk = false;  
@@ -1026,12 +1599,14 @@ bool FileCopier::continueScanningAndCopy()
             
             QString destFilePath = QDir::cleanPath(QDir(destPath).filePath(relativePath));
             
-            if (!DiskUtils::isPathSafe(destFilePath, destPath)) {
+            if (!DiskUtils::isPathSafe(QFileInfo(destFilePath).absolutePath(), destPath)) {
                 qWarning() << "FileCopier: Destination path escapes target directory:" << destFilePath << "base:" << destPath;
                 {
                     QMutexLocker locker(&m_progressMutex);
                     if (m_destFileProgressList.contains(destIdx) && globalIndex < m_destFileProgressList[destIdx].size()) {
                         m_destFileProgressList[destIdx][globalIndex].status = FileStatus::Failed;
+                        m_destFileProgressList[destIdx][globalIndex].errorMessage =
+                            tr("Unsafe source or destination path: %1").arg(relativePath);
                     }
                 }
                 appendOk = false;  
@@ -1047,7 +1622,7 @@ bool FileCopier::continueScanningAndCopy()
                     QMutexLocker locker(&m_progressMutex);
                     if (m_destFileProgressList.contains(destIdx) && globalIndex < m_destFileProgressList[destIdx].size()) {
                         m_destFileProgressList[destIdx][globalIndex].status = FileStatus::Skipped;
-                        m_destFileProgressList[destIdx][globalIndex].progress = 1.0;
+                        m_destFileProgressList[destIdx][globalIndex].progress = 100.0;
                         
                         const qint64 skipSize = m_destFileProgressList[destIdx][globalIndex].size;
                         m_destCopiedBytes[destIdx] += skipSize
@@ -1072,6 +1647,7 @@ bool FileCopier::continueScanningAndCopy()
                 continue;
             }
 
+            if (!waitIfPaused()) return true;
             
             
             if (isCancelled()) {
@@ -1113,14 +1689,22 @@ bool FileCopier::continueScanningAndCopy()
             
             
             QString srcChecksum;
-            bool copyOk = copyFileOptimized(destIdx, fileInfo.filePath, destFilePath, srcChecksum);
+            QString writtenPath;
+            bool copyOk = copyFileOptimized(destIdx, fileInfo.filePath, destFilePath, srcChecksum, writtenPath);
             
             if (copyOk) {
-                bool verified = verifyFileOptimized(destIdx, globalIndex, destFilePath, srcChecksum);
+                bool verified = verifyFileOptimized(destIdx, globalIndex, writtenPath, srcChecksum);
+                bool replacementFailed = false;
 
                 
-                if (isCancelled()) {
+                if (!waitIfPaused()) {
+                    if (writtenPath != destFilePath) QFile::remove(writtenPath);
                     return true;  
+                }
+                if (verified && writtenPath != destFilePath
+                    && !replaceDestinationFile(writtenPath, destFilePath)) {
+                    replacementFailed = true;
+                    verified = false;
                 }
 
                 if (verified) {
@@ -1129,6 +1713,7 @@ bool FileCopier::continueScanningAndCopy()
                         if (m_destFileProgressList.contains(destIdx) && globalIndex < m_destFileProgressList[destIdx].size()) {
                             m_destFileProgressList[destIdx][globalIndex].status = FileStatus::Completed;
                             m_destFileProgressList[destIdx][globalIndex].checksum = srcChecksum;
+                            m_destFileProgressList[destIdx][globalIndex].checksumDate = QDateTime::currentDateTime();
                         }
                     }
                     
@@ -1136,12 +1721,17 @@ bool FileCopier::continueScanningAndCopy()
                     
                     updateFileProgress(destIdx, fileInfo.filePath, fileInfo.size, fileInfo.size);
                 } else {
+                    const bool keepDirect = m_abandoned.load(std::memory_order_acquire)
+                        && writtenPath == destFilePath;
+                    if (!keepDirect) QFile::remove(writtenPath);
                     {
                         QMutexLocker locker(&m_progressMutex);
                         if (m_destFileProgressList.contains(destIdx) && globalIndex < m_destFileProgressList[destIdx].size()) {
                             m_destFileProgressList[destIdx][globalIndex].status = FileStatus::Failed;
                             
-                            m_destFileProgressList[destIdx][globalIndex].errorMessage = tr("Checksum verification failed");
+                            m_destFileProgressList[destIdx][globalIndex].errorMessage =
+                                replacementFailed ? tr("Failed to replace destination file")
+                                                  : tr("Checksum verification failed");
                         }
                     }
                     appendOk = false;  
@@ -1214,6 +1804,8 @@ void FileCopier::copyToDestination(int destIndex, const QString& destPath)
                 QMutexLocker locker(&m_progressMutex);
                 if (m_destFileProgressList.contains(destIndex) && i < m_destFileProgressList[destIndex].size()) {
                     m_destFileProgressList[destIndex][i].status = FileStatus::Failed;
+                    m_destFileProgressList[destIndex][i].errorMessage =
+                        tr("Unsafe source or destination path: %1").arg(relativePath);
                 }
             }
             QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath]() {
@@ -1227,12 +1819,14 @@ void FileCopier::copyToDestination(int destIndex, const QString& destPath)
         QString destFilePath = QDir::cleanPath(QDir(destPath).filePath(relativePath));
 
         
-        if (!DiskUtils::isPathSafe(destFilePath, destPath)) {
+        if (!DiskUtils::isPathSafe(QFileInfo(destFilePath).absolutePath(), destPath)) {
             qWarning() << "FileCopier: Destination path escapes target directory:" << destFilePath << "base:" << destPath;
             {
                 QMutexLocker locker(&m_progressMutex);
                 if (m_destFileProgressList.contains(destIndex) && i < m_destFileProgressList[destIndex].size()) {
                     m_destFileProgressList[destIndex][i].status = FileStatus::Failed;
+                    m_destFileProgressList[destIndex][i].errorMessage =
+                        tr("Unsafe source or destination path: %1").arg(relativePath);
                 }
             }
             QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath, destFilePath]() {
@@ -1263,7 +1857,7 @@ void FileCopier::copyToDestination(int destIndex, const QString& destPath)
                 QMutexLocker locker(&m_progressMutex);
                 if (m_destFileProgressList.contains(destIndex) && i < m_destFileProgressList[destIndex].size()) {
                     m_destFileProgressList[destIndex][i].status = FileStatus::Skipped;
-                    m_destFileProgressList[destIndex][i].progress = 1.0;
+                    m_destFileProgressList[destIndex][i].progress = 100.0;
                     
                     
                     const qint64 skipSize = m_destFileProgressList[destIndex][i].size;
@@ -1283,9 +1877,16 @@ void FileCopier::copyToDestination(int destIndex, const QString& destPath)
                 if (!safeThis) return;
                 emit safeThis->fileSkipped(filePath);
             }, Qt::QueuedConnection);
+            
+            
+            
+            if (i == 0 || (i & 63) == 0) {
+                emitTotalProgress();
+            }
             continue;
         }
 
+        if (!waitIfPaused()) return;
         
         
         if (isCancelled()) {
@@ -1305,6 +1906,8 @@ void FileCopier::copyToDestination(int destIndex, const QString& destPath)
                 QMutexLocker locker(&m_progressMutex);
                 if (m_destFileProgressList.contains(destIndex) && i < m_destFileProgressList[destIndex].size()) {
                     m_destFileProgressList[destIndex][i].status = FileStatus::Failed;
+                    m_destFileProgressList[destIndex][i].errorMessage =
+                        tr("Cannot create directory: %1").arg(destFileInfo.absolutePath());
                 }
             }
             QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath, destPath = destFileInfo.absolutePath()]() {
@@ -1317,17 +1920,43 @@ void FileCopier::copyToDestination(int destIndex, const QString& destPath)
         
         
         QString srcChecksum;
+        QString writtenPath;
         bool success = false;
         
         
-        success = copyFileOptimized(destIndex, fileInfo.filePath, destFilePath, srcChecksum);
+        QString failureDetail;
+        ErrorInfo::Code failureCode = ErrorInfo::FileWriteFailed;
+        success = copyFileOptimized(destIndex, fileInfo.filePath, destFilePath, srcChecksum, writtenPath,
+                                    &failureCode, &failureDetail);
         
         if (success) {
-            bool verified = verifyFileOptimized(destIndex, i, destFilePath, srcChecksum);
+            
+            
+            
+            {
+                QMutexLocker locker(&m_progressMutex);
+                const qint64 writtenSize = QFileInfo(writtenPath).size();
+                if (writtenSize >= 0 && m_destFileProgressList.contains(destIndex)
+                    && i < m_destFileProgressList[destIndex].size()
+                    && writtenSize != m_destFileProgressList[destIndex][i].size) {
+                    m_totalBytes += writtenSize - m_destFileProgressList[destIndex][i].size;
+                    m_destFileProgressList[destIndex][i].size = writtenSize;
+                }
+            }
+
+            bool verified = verifyFileOptimized(destIndex, i, writtenPath, srcChecksum);
 
             
-            if (isCancelled()) {
+            if (!waitIfPaused()) {
+                if (writtenPath != destFilePath) QFile::remove(writtenPath);
                 return;
+            }
+
+            bool replacementFailed = false;
+            if (verified && writtenPath != destFilePath
+                && !replaceDestinationFile(writtenPath, destFilePath)) {
+                verified = false;
+                replacementFailed = true;
             }
 
             {
@@ -1338,11 +1967,23 @@ void FileCopier::copyToDestination(int destIndex, const QString& destPath)
                     
                     
                     if (verified) {
-                        m_destFileProgressList[destIndex][i].bytesCopied = fileInfo.size;
+                        
+                        
+                        
+                        
+                        
+                        const qint64 actualSize = QFileInfo(destFilePath).size();
+                        if (actualSize >= 0 && actualSize != m_destFileProgressList[destIndex][i].size) {
+                            m_totalBytes += actualSize - fileInfo.size;
+                            m_destFileProgressList[destIndex][i].size = actualSize;
+                        }
+                        m_destFileProgressList[destIndex][i].bytesCopied = actualSize;
+                        m_destFileProgressList[destIndex][i].progress = 100.0;
                     }
                     
                     if (!verified) {
-                        m_destFileProgressList[destIndex][i].errorMessage = tr("Checksum verification failed");
+                        m_destFileProgressList[destIndex][i].errorMessage = replacementFailed
+                            ? tr("Failed to replace destination file") : tr("Checksum verification failed");
                     }
 
                     if (verified) {
@@ -1364,11 +2005,16 @@ void FileCopier::copyToDestination(int destIndex, const QString& destPath)
             
             
             if (!verified) {
-                QFile::remove(destFilePath);
-                QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath]() {
+                const bool keepDirect = m_abandoned.load(std::memory_order_acquire)
+                    && writtenPath == destFilePath;
+                if (!keepDirect) QFile::remove(writtenPath);
+                QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath, replacementFailed]() {
                 if (!safeThis) return;
-                emit safeThis->fileFailed(filePath, ErrorInfo(ErrorInfo::ChecksumFailed, tr("Checksum verification failed"), 
-                                                  tr("Destination file checksum does not match source file"), filePath));
+                emit safeThis->fileFailed(filePath, ErrorInfo(
+                    replacementFailed ? ErrorInfo::FileWriteFailed : ErrorInfo::ChecksumFailed,
+                    replacementFailed ? tr("Failed to replace destination file") : tr("Checksum verification failed"),
+                    replacementFailed ? tr("Cannot atomically replace destination file")
+                                      : tr("Destination file checksum does not match source file"), filePath));
             }, Qt::QueuedConnection);
             continue;
             }
@@ -1383,14 +2029,18 @@ void FileCopier::copyToDestination(int destIndex, const QString& destPath)
                 if (m_destFileProgressList.contains(destIndex) && i < m_destFileProgressList[destIndex].size()) {
                     m_destFileProgressList[destIndex][i].status = FileStatus::Failed;
                     
-                    m_destFileProgressList[destIndex][i].errorMessage = tr("Copy failed: write error");
+                    
+                    m_destFileProgressList[destIndex][i].errorMessage =
+                        failureDetail.isEmpty() ? tr("Copy failed: write error") : failureDetail;
                 }
             }
 
-            QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath]() {
+            QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath, failureCode, failureDetail]() {
                 if (!safeThis) return;
-                emit safeThis->fileFailed(filePath, ErrorInfo(ErrorInfo::FileWriteFailed, tr("Copy failed"),
-                                                  tr("Failed to write to destination file"), filePath));
+                const QString detail = failureDetail.isEmpty() ? tr("Failed to write to destination file") : failureDetail;
+                emit safeThis->fileFailed(filePath, ErrorInfo(failureCode,
+                    failureCode == ErrorInfo::FileOpenFailed ? tr("Cannot open file") : tr("Copy failed"),
+                    detail, filePath));
             }, Qt::QueuedConnection);
 
             continue;  
@@ -1432,6 +2082,8 @@ void FileCopier::copyToAllDestinationsParallel()
             for (int d = 0; d < destCount; ++d) {
                 if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size()) {
                     m_destFileProgressList[d][i].status = FileStatus::Failed;
+                    m_destFileProgressList[d][i].errorMessage =
+                        tr("Unsafe source or destination path: %1").arg(relativePath);
                 }
             }
             QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath]() {
@@ -1449,13 +2101,15 @@ void FileCopier::copyToAllDestinationsParallel()
         QVector<QString> destFilePaths(destCount);
         for (int d = 0; d < destCount; ++d) {
             QString destPath = QDir::cleanPath(QDir(m_config.destinationPaths[d]).filePath(relativePath));
-            if (!DiskUtils::isPathSafe(destPath, m_config.destinationPaths[d])) {
+            if (!DiskUtils::isPathSafe(QFileInfo(destPath).absolutePath(), m_config.destinationPaths[d])) {
                 qWarning() << "FileCopier: Destination path escapes target directory:" << destPath << "base:" << m_config.destinationPaths[d];
                 skipDest[d] = true;
                 destFilePaths[d] = destPath;
                 QMutexLocker locker(&m_progressMutex);
                 if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size()) {
                     m_destFileProgressList[d][i].status = FileStatus::Failed;
+                    m_destFileProgressList[d][i].errorMessage =
+                        tr("Destination path escapes target directory: %1").arg(destPath);
                 }
             } else {
                 destFilePaths[d] = destPath;
@@ -1495,7 +2149,7 @@ void FileCopier::copyToAllDestinationsParallel()
                 QMutexLocker locker(&m_progressMutex);
                 if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size()) {
                     m_destFileProgressList[d][i].status = FileStatus::Skipped;
-                    m_destFileProgressList[d][i].progress = 1.0;
+                    m_destFileProgressList[d][i].progress = 100.0;
                     
                     const qint64 skipSize = m_destFileProgressList[d][i].size;
                     m_destCopiedBytes[d] += skipSize
@@ -1512,6 +2166,7 @@ void FileCopier::copyToAllDestinationsParallel()
             }
         }
 
+        if (!waitIfPaused()) return;
         
         
         if (m_cancelled.loadAcquire()) {
@@ -1574,8 +2229,11 @@ void FileCopier::copyToAllDestinationsParallel()
             for (int d = 0; d < destCount; ++d) {
                 if (!skipDest[d]) {
                     QMutexLocker locker(&m_progressMutex);
-                    if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size())
+                    if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size()) {
                         m_destFileProgressList[d][i].status = FileStatus::Failed;
+                        m_destFileProgressList[d][i].errorMessage =
+                            tr("Failed to open source file for reading: %1").arg(srcFile.errorString());
+                    }
                 }
             }
             QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath]() {
@@ -1596,8 +2254,10 @@ void FileCopier::copyToAllDestinationsParallel()
             for (int d = 0; d < destCount; ++d) {
                 if (!skipDest[d]) {
                     QMutexLocker locker(&m_progressMutex);
-                    if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size())
+                    if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size()) {
                         m_destFileProgressList[d][i].status = FileStatus::Failed;
+                        m_destFileProgressList[d][i].errorMessage = tr("Failed to allocate copy buffer");
+                    }
                 }
             }
             QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath, bufferSize]() {
@@ -1614,8 +2274,10 @@ void FileCopier::copyToAllDestinationsParallel()
             for (int d = 0; d < destCount; ++d) {
                 if (!skipDest[d]) {
                     QMutexLocker locker(&m_progressMutex);
-                    if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size())
+                    if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size()) {
                         m_destFileProgressList[d][i].status = FileStatus::Failed;
+                        m_destFileProgressList[d][i].errorMessage = tr("Failed to allocate copy buffer");
+                    }
                 }
             }
             QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath, bufferSize]() {
@@ -1636,7 +2298,17 @@ void FileCopier::copyToAllDestinationsParallel()
         bool openFailed = false;
         for (int d = 0; d < destCount; ++d) {
             if (skipDest[d]) continue;
-            writeTargets[d] = std::make_unique<DestWriteTarget>(destFilePaths[d], srcFile.size());
+            writeTargets[d] = std::make_unique<DestWriteTarget>(
+                destFilePaths[d], srcFile.size(), m_plannedDestPaths);
+            if (writeTargets[d]->hasError()) {
+                openFailed = true;
+                QMutexLocker locker(&m_progressMutex);
+                if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size()) {
+                    m_destFileProgressList[d][i].status = FileStatus::Failed;
+                    m_destFileProgressList[d][i].errorMessage = tr("Insufficient free space to safely replace destination file");
+                }
+                continue;
+            }
             destFiles[d] = std::make_unique<QFile>(writeTargets[d]->writePath());
             if (destFiles[d]->open(QIODevice::WriteOnly)) {
                 opened[d] = true;
@@ -1644,8 +2316,11 @@ void FileCopier::copyToAllDestinationsParallel()
             } else {
                 openFailed = true;
                 QMutexLocker locker(&m_progressMutex);
-                if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size())
+                if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size()) {
                     m_destFileProgressList[d][i].status = FileStatus::Failed;
+                    m_destFileProgressList[d][i].errorMessage =
+                        tr("Failed to open destination file for writing: %1").arg(destFiles[d]->errorString());
+                }
             }
         }
         if (openFailed) {
@@ -1659,6 +2334,11 @@ void FileCopier::copyToAllDestinationsParallel()
                     if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size()) {
                         if (m_destFileProgressList[d][i].status == FileStatus::Copying) {
                             m_destFileProgressList[d][i].status = FileStatus::Failed;
+                            if (m_destFileProgressList[d][i].errorMessage.isEmpty()) {
+                                
+                                m_destFileProgressList[d][i].errorMessage =
+                                    tr("Copy aborted because another destination file could not be opened");
+                            }
                         }
                     }
                 }
@@ -1667,7 +2347,7 @@ void FileCopier::copyToAllDestinationsParallel()
             for (int d = 0; d < destCount; ++d) {
                 if (opened[d] && destFiles[d]) {
                     destFiles[d]->close();
-                    destFiles[d]->remove();
+                    writeTargets[d]->discard(m_abandoned.load(std::memory_order_acquire));
                 }
             }
             QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath]() {
@@ -1752,8 +2432,12 @@ void FileCopier::copyToAllDestinationsParallel()
                                            << "expected:" << readSize << "actual:" << written
                                            << "error:" << destFiles[d]->errorString();
                                 QMutexLocker locker(&m_progressMutex);
-                                if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size())
+                                
+                                if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size()) {
                                     m_destFileProgressList[d][i].status = FileStatus::Failed;
+                                    m_destFileProgressList[d][i].errorMessage =
+                                        tr("Failed to write destination %1: %2").arg(destFilePaths[d], destFiles[d]->errorString());
+                                }
                                 copySuccess = false;
                                 break;
                             }
@@ -1767,8 +2451,12 @@ void FileCopier::copyToAllDestinationsParallel()
                                        << "expected:" << readSize << "actual:" << writeSize
                                        << "error:" << destFiles[d]->errorString();
                             QMutexLocker locker(&m_progressMutex);
-                            if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size())
+                            
+                            if (m_destFileProgressList.contains(d) && i < m_destFileProgressList[d].size()) {
                                 m_destFileProgressList[d][i].status = FileStatus::Failed;
+                                m_destFileProgressList[d][i].errorMessage =
+                                    tr("Failed to write destination %1: %2").arg(destFilePaths[d], destFiles[d]->errorString());
+                            }
                             copySuccess = false;
                         }
                     }
@@ -1815,6 +2503,12 @@ void FileCopier::copyToAllDestinationsParallel()
             }
         }
 
+        if (copySuccess && fileBytesCopied != fileSize) {
+            qWarning() << "FileCopier: Source size changed during copy:" << fileInfo.filePath
+                       << "expected:" << fileSize << "actual:" << fileBytesCopied;
+            copySuccess = false;
+        }
+
         
         QString srcChecksum = checksumCalc.finalize();
 
@@ -1822,50 +2516,56 @@ void FileCopier::copyToAllDestinationsParallel()
         
         for (int d = 0; d < destCount; ++d) {
             if (destFiles[d]) {
-                destFiles[d]->flush();
+                if (!destFiles[d]->flush()) {
+                    qWarning() << "FileCopier: Failed to flush destination:" << destFilePaths[d]
+                               << "error:" << destFiles[d]->errorString();
+                    copySuccess = false;
+                }
+
+                bool syncOk = true;
 #ifdef Q_OS_WIN
                 
                 int fd = destFiles[d]->handle();
-                if (fd != -1) {
+                if (fd == -1) {
+                    syncOk = false;
+                } else {
                     HANDLE h = (HANDLE)_get_osfhandle(fd);
-                    if (h != INVALID_HANDLE_VALUE) {
-                        if (!FlushFileBuffers(h)) {
-                            qWarning() << "FileCopier: FlushFileBuffers failed, error:" << GetLastError();
-                        }
+                    if (h == INVALID_HANDLE_VALUE) {
+                        syncOk = false;
+                    } else if (!FlushFileBuffers(h)) {
+                        qWarning() << "FileCopier: FlushFileBuffers failed for" << destFilePaths[d]
+                                   << "error:" << GetLastError();
+                        syncOk = false;
                     }
                 }
 #elif defined(Q_OS_MAC)
                 
                 int fd = destFiles[d]->handle();
-                if (fd != -1) {
-                    if (fcntl(fd, F_FULLFSYNC) == -1) {
-                        qWarning() << "FileCopier: F_FULLFSYNC failed";
-                    }
+                if (fd == -1 || fcntl(fd, F_FULLFSYNC) == -1) {
+                    qWarning() << "FileCopier: F_FULLFSYNC failed for" << destFilePaths[d];
+                    syncOk = false;
                 }
 #else
                 
                 int fd = destFiles[d]->handle();
-                if (fd != -1) {
-                    if (fsync(fd) != 0) {
-                        qWarning() << "FileCopier: fsync failed";
-                    }
+                if (fd == -1 || fsync(fd) != 0) {
+                    qWarning() << "FileCopier: fsync failed for" << destFilePaths[d];
+                    syncOk = false;
                 }
 #endif
+                if (!syncOk) {
+                    qWarning() << "FileCopier: Failed to synchronize destination:" << destFilePaths[d];
+                    copySuccess = false;
+                }
                 
             }
         }
 
         
-        
         if (copySuccess) {
             for (int d = 0; d < destCount; ++d) {
                 if (skipDest[d] || !writeTargets[d]) continue;
                 destFiles[d]->close();
-                if (!writeTargets[d]->commit()) {
-                    qWarning() << "FileCopier: Failed to replace existing dest file:" << destFilePaths[d];
-                    copySuccess = false;
-                    break;
-                }
             }
         }
         
@@ -1888,7 +2588,7 @@ void FileCopier::copyToAllDestinationsParallel()
             for (int d = 0; d < destCount; ++d) {
                 if (destFiles[d]) {
                     destFiles[d]->close();
-                    if (destFiles[d]->exists()) destFiles[d]->remove();
+                    writeTargets[d]->discard(m_abandoned.load(std::memory_order_acquire));
                 }
             }
             if (!isCancelled()) {
@@ -1903,17 +2603,29 @@ void FileCopier::copyToAllDestinationsParallel()
         }
 
         
+        
+        
+        if (fileSize != fileInfo.size) {
+            QMutexLocker locker(&m_progressMutex);
+            m_totalBytes += fileSize - fileInfo.size;
+        }
         for (int d = 0; d < destCount; ++d) {
             if (skipDest[d]) continue;
 
-            bool verified = verifyFileOptimized(d, i, destFilePaths[d], srcChecksum);
-            if (isCancelled()) {
+            bool verified = verifyFileOptimized(d, i, writeTargets[d]->writePath(), srcChecksum);
+            if (!waitIfPaused()) {
                 
                 for (int k = d; k < destCount; ++k) {
                     if (destFiles[k]) destFiles[k]->close();
+                    if (writeTargets[k]) writeTargets[k]->discardTemporary();
                 }
                 fatalError = true;
                 break;
+            }
+            bool replacementFailed = false;
+            if (verified && !writeTargets[d]->commit()) {
+                verified = false;
+                replacementFailed = true;
             }
             {
                 QMutexLocker locker(&m_progressMutex);
@@ -1921,11 +2633,14 @@ void FileCopier::copyToAllDestinationsParallel()
                     m_destFileProgressList[d][i].status = verified ? FileStatus::Completed : FileStatus::Failed;
                     
                     if (verified) {
-                        m_destFileProgressList[d][i].bytesCopied = fileInfo.size;
+                        m_destFileProgressList[d][i].size = fileSize;
+                        m_destFileProgressList[d][i].bytesCopied = fileSize;
+                        m_destFileProgressList[d][i].progress = 100.0;
                     }
                     
                     if (!verified) {
-                        m_destFileProgressList[d][i].errorMessage = tr("Checksum verification failed");
+                        m_destFileProgressList[d][i].errorMessage = replacementFailed
+                            ? tr("Failed to replace destination file") : tr("Checksum verification failed");
                     }
                     if (verified && !srcChecksum.isEmpty()) {
                         m_destFileProgressList[d][i].checksum = srcChecksum;
@@ -1943,7 +2658,10 @@ void FileCopier::copyToAllDestinationsParallel()
                 
                 if (destFiles[d]) {
                     destFiles[d]->close();
-                    QFile::remove(destFilePaths[d]);
+                    writeTargets[d]->discard(m_abandoned.load(std::memory_order_acquire));
+                }
+                for (int rest = d + 1; rest < destCount; ++rest) {
+                    if (writeTargets[rest]) writeTargets[rest]->discardTemporary();
                 }
                 
                 
@@ -1959,10 +2677,13 @@ void FileCopier::copyToAllDestinationsParallel()
                         }
                     }
                 }
-                QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath]() {
+                QMetaObject::invokeMethod(this, [safeThis, filePath = fileInfo.filePath, replacementFailed]() {
                     if (!safeThis) return;
-                    emit safeThis->fileFailed(filePath, ErrorInfo(ErrorInfo::ChecksumFailed, tr("Checksum verification failed"), 
-                                                      tr("Destination file checksum does not match source file"), filePath));
+                    emit safeThis->fileFailed(filePath, ErrorInfo(
+                        replacementFailed ? ErrorInfo::FileWriteFailed : ErrorInfo::ChecksumFailed,
+                        replacementFailed ? tr("Failed to replace destination file") : tr("Checksum verification failed"),
+                        replacementFailed ? tr("Cannot atomically replace destination file")
+                                          : tr("Destination file checksum does not match source file"), filePath));
                 }, Qt::QueuedConnection);
                 fatalError = true;
                 break;  
@@ -2050,7 +2771,7 @@ QString FileCopier::calculateChecksumMmap(const QString& filePath)
         }
         for (size_t off = 0; off < dataSize; off += chunkSize) {
             
-            if (isCancelled()) {
+            if (!waitIfPaused()) {
                 XXH3_freeState(state);
                 file.unmap(data);
                 file.close();
@@ -2073,7 +2794,7 @@ QString FileCopier::calculateChecksumMmap(const QString& filePath)
         }
         for (size_t off = 0; off < dataSize; off += chunkSize) {
             
-            if (isCancelled()) {
+            if (!waitIfPaused()) {
                 XXH3_freeState(state);
                 file.unmap(data);
                 file.close();
@@ -2093,7 +2814,7 @@ QString FileCopier::calculateChecksumMmap(const QString& filePath)
         blake3_hasher_init(&hasher);
         for (size_t off = 0; off < dataSize; off += chunkSize) {
             
-            if (isCancelled()) {
+            if (!waitIfPaused()) {
                 file.unmap(data);
                 file.close();
                 return QString();
@@ -2115,7 +2836,7 @@ QString FileCopier::calculateChecksumMmap(const QString& filePath)
         }
         for (size_t off = 0; off < dataSize; off += chunkSize) {
             
-            if (isCancelled()) {
+            if (!waitIfPaused()) {
                 XXH64_freeState(state);
                 file.unmap(data);
                 file.close();
@@ -2151,25 +2872,42 @@ void FileCopier::updateFileProgress(int destIndex, const QString& srcPath,
             int i = it.value();
             if (i < m_destFileProgressList[destIndex].size()) {
                 m_destFileProgressList[destIndex][i].bytesCopied = bytesCopied;
-                m_destFileProgressList[destIndex][i].progress = 
-                    fileSize > 0 ? static_cast<double>(bytesCopied) / fileSize * 100.0 : 0;
+                m_destFileProgressList[destIndex][i].progress =
+                    fileSize > 0 ? static_cast<double>(bytesCopied) / fileSize * 100.0 : 100.0;
             }
         }
     }
 }
 
 bool FileCopier::copyFileOptimized(int destIndex, const QString& src,
-                                   const QString& dest, QString& srcChecksum)
+                                   const QString& dest, QString& srcChecksum, QString& writtenPath,
+                                   ErrorInfo::Code* errorCode, QString* errorDetail)
 {
     QPointer<FileCopier> safeThis = m_safeThis;
+    
+    
+    const QString writeErrorDetail = tr("Copy failed: write error");
+    auto reportFailure = [errorCode, errorDetail](ErrorInfo::Code code, const QString& detail) {
+        if (errorCode) *errorCode = code;
+        if (errorDetail) *errorDetail = detail;
+    };
     QFile srcFile(src);
     if (!srcFile.open(QIODevice::ReadOnly)) {
         qWarning() << "FileCopier: Failed to open source file:" << src
                    << "error:" << srcFile.errorString();
+        reportFailure(ErrorInfo::FileOpenFailed,
+                      tr("Failed to open source file for reading: %1").arg(srcFile.errorString()));
         return false;
     }
 
-    DestWriteTarget writeTarget(dest, srcFile.size());
+    DestWriteTarget writeTarget(dest, srcFile.size(), m_plannedDestPaths);
+    if (writeTarget.hasError()) {
+        qWarning() << "FileCopier: Insufficient free space to safely replace existing dest file:" << dest;
+        srcFile.close();
+        reportFailure(ErrorInfo::FileWriteFailed,
+                      tr("Insufficient free space to safely replace destination file"));
+        return false;
+    }
     QFile destFile(writeTarget.writePath());
     if (!destFile.open(QIODevice::WriteOnly)) {
         QFileInfo destInfo(dest);
@@ -2179,12 +2917,16 @@ bool FileCopier::copyFileOptimized(int destIndex, const QString& src,
                 qWarning() << "FileCopier: Failed to open dest file even after removing read-only:" << dest
                            << "error:" << destFile.errorString();
                 srcFile.close();
+                reportFailure(ErrorInfo::FileOpenFailed,
+                              tr("Failed to open destination file for writing: %1").arg(destFile.errorString()));
                 return false;
             }
         } else {
             qWarning() << "FileCopier: Failed to open dest file:" << dest
                        << "error:" << destFile.errorString();
             srcFile.close();
+            reportFailure(ErrorInfo::FileOpenFailed,
+                          tr("Failed to open destination file for writing: %1").arg(destFile.errorString()));
             return false;
         }
     }
@@ -2202,7 +2944,8 @@ bool FileCopier::copyFileOptimized(int destIndex, const QString& src,
     } catch (const std::exception& e) {
         qWarning() << "FileCopier: Exception during buffer allocation:" << e.what();
         destFile.close();
-        destFile.remove();
+        writeTarget.discard(m_abandoned.load(std::memory_order_acquire));
+        reportFailure(ErrorInfo::MemoryError, tr("Failed to allocate copy buffer"));
         return false;
     }
     
@@ -2216,7 +2959,7 @@ bool FileCopier::copyFileOptimized(int destIndex, const QString& src,
         if (m_cancelled.loadAcquire()) {
             destFile.close();
             srcFile.close();
-            destFile.remove();
+            writeTarget.discard(m_abandoned.load(std::memory_order_acquire));
             return false;
         }
 
@@ -2228,7 +2971,7 @@ bool FileCopier::copyFileOptimized(int destIndex, const QString& src,
             if (m_cancelled.loadAcquire()) {
                 destFile.close();
                 srcFile.close();
-                destFile.remove();
+                writeTarget.discard(m_abandoned.load(std::memory_order_acquire));
                 return false;
             }
         }
@@ -2239,7 +2982,9 @@ bool FileCopier::copyFileOptimized(int destIndex, const QString& src,
                        << "error:" << srcFile.errorString();
             destFile.close();
             srcFile.close();
-            destFile.remove();
+            writeTarget.discard(m_abandoned.load(std::memory_order_acquire));
+            reportFailure(ErrorInfo::FileWriteFailed,
+                          tr("Failed to read source file: %1").arg(srcFile.errorString()));
             return false;
         }
         if (readSize == 0) {
@@ -2256,7 +3001,8 @@ bool FileCopier::copyFileOptimized(int destIndex, const QString& src,
                            << "error:" << destFile.errorString();
                 destFile.close();
                 srcFile.close();
-                destFile.remove();
+                writeTarget.discard(m_abandoned.load(std::memory_order_acquire));
+                reportFailure(ErrorInfo::FileWriteFailed, writeErrorDetail);
                 return false;
             }
             
@@ -2299,53 +3045,79 @@ bool FileCopier::copyFileOptimized(int destIndex, const QString& src,
             }
         }
     }
+
+    if (fileBytesCopied != fileSize) {
+        qWarning() << "FileCopier: Source size changed during copy:" << src
+                   << "expected:" << fileSize << "actual:" << fileBytesCopied;
+        destFile.close();
+        srcFile.close();
+        writeTarget.discard(m_abandoned.load(std::memory_order_acquire));
+        return false;
+    }
     
     
     srcChecksum = checksumCalc.finalize();
     
     
-    destFile.flush();
+    if (!destFile.flush()) {
+        qWarning() << "FileCopier: Failed to flush destination:" << dest
+                   << "error:" << destFile.errorString();
+        destFile.close();
+        srcFile.close();
+        writeTarget.discard(m_abandoned.load(std::memory_order_acquire));
+        reportFailure(ErrorInfo::FileWriteFailed, tr("Failed to flush destination file: %1").arg(destFile.errorString()));
+        return false;
+    }
+
+    bool syncOk = true;
 #ifdef Q_OS_WIN
     
     int fd = destFile.handle();
-    if (fd != -1) {
+    if (fd == -1) {
+        syncOk = false;
+    } else {
         HANDLE h = (HANDLE)_get_osfhandle(fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            if (!FlushFileBuffers(h)) {
-                qWarning() << "FileCopier: FlushFileBuffers failed for" << dest
-                           << "error:" << GetLastError();
-            }
+        if (h == INVALID_HANDLE_VALUE) {
+            syncOk = false;
+        } else if (!FlushFileBuffers(h)) {
+            qWarning() << "FileCopier: FlushFileBuffers failed for" << dest
+                       << "error:" << GetLastError();
+            syncOk = false;
         }
     }
 #elif defined(Q_OS_MAC)
     
     int fd = destFile.handle();
-    if (fd != -1) {
-        if (fcntl(fd, F_FULLFSYNC) == -1) {
-            qWarning() << "FileCopier: F_FULLFSYNC failed for" << dest;
-        }
+    if (fd == -1 || fcntl(fd, F_FULLFSYNC) == -1) {
+        qWarning() << "FileCopier: F_FULLFSYNC failed for" << dest;
+        syncOk = false;
     }
 #else
     int fd = destFile.handle();
-    if (fd != -1) {
-        if (fsync(fd) != 0) {
-            qWarning() << "FileCopier: fsync failed for" << dest;
-        }
+    if (fd == -1 || fsync(fd) != 0) {
+        qWarning() << "FileCopier: fsync failed for" << dest;
+        syncOk = false;
     }
 #endif
+    if (!syncOk) {
+        qWarning() << "FileCopier: Failed to synchronize destination:" << dest;
+        destFile.close();
+        srcFile.close();
+        writeTarget.discard(m_abandoned.load(std::memory_order_acquire));
+        reportFailure(ErrorInfo::FileWriteFailed, tr("Failed to synchronize destination file to disk"));
+        return false;
+    }
     destFile.close();
     srcFile.close();
     
-    if (!writeTarget.commit()) {
-        qWarning() << "FileCopier: Failed to replace existing dest file:" << dest;
-        return false;
-    }
-    
+    writtenPath = writeTarget.writePath();
     return true;
 }
 
 bool FileCopier::verifyFileOptimized(int destIndex, int fileIndex, const QString& dest, const QString& srcChecksum)
 {
+    if (!waitIfPaused()) return false;
+
     if (m_config.checksumAlgorithm == ChecksumAlgorithm::FileSize) {
         QFileInfo destInfo(dest);
         QString destSizeStr = QString::number(destInfo.size());
@@ -2382,6 +3154,12 @@ bool FileCopier::verifyFileOptimized(int destIndex, int fileIndex, const QString
         destChecksum = calculateChecksumMmap(dest);
     } else {
         destChecksum = m_validator->calculateChecksum(dest);
+    }
+
+    if (!waitIfPaused()) {
+        m_activeVerifyDest = -1;
+        m_activeVerifyFile = -1;
+        return false;
     }
 
     m_activeVerifyDest = -1;
@@ -2460,7 +3238,8 @@ bool FileCopier::shouldSkipFile(const QString& src, const QString& dest, QString
     }
     
     QFileInfo destInfo(dest);
-    if (!destInfo.exists()) {
+    
+    if (!destInfo.exists() || !destInfo.isFile()) {
         return false;
     }
     

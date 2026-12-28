@@ -17,11 +17,13 @@ class QCheckBox;
 class QTabWidget;
 class QComboBox;
 class QPushButton;
+class NotificationService;
 
 class SettingsDialog : public QDialog
 {
     Q_OBJECT
     friend class MainWindow;
+    friend class TestSettingsDialog;
 
 public:
     explicit SettingsDialog(QWidget *parent = nullptr);
@@ -37,6 +39,8 @@ public:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+    
+    void done(int result) override;
     void showEvent(QShowEvent* event) override;
 
 private slots:
@@ -83,6 +87,9 @@ private:
 private:
     void updateEmailControlsState();
     std::atomic<bool> m_shuttingDown{false};
+    bool m_emailTestBusy = false;
+    quint64 m_emailTestGeneration = 0;
+    NotificationService* m_emailTestService = nullptr;
 };
 
 #endif 

@@ -9,6 +9,8 @@
 
 #include <QDialog>
 #include <QElapsedTimer>
+#include <QFuture>
+#include <QThreadPool>
 #include <atomic>
 #include <memory>
 #include "models/dbmodels.h"
@@ -35,6 +37,8 @@ class PaginationBar;
 class StatisticsQueryDialog : public QDialog
 {
     Q_OBJECT
+
+    friend class TestStatisticsDialog;
 
 public:
       
@@ -98,13 +102,16 @@ protected:
 public:
     void shutdown();
     void invalidateCacheAndRefresh();
+    
+    void reloadSelectionListKeepingSelection();
 
 private:
-    
+    enum class OperationKind { Task, File, Report };
+
     
     void resetBusyState();
-    
-    void scheduleResetBusyState();
+    void resetOperationBusyState(OperationKind kind);
+    bool isOperationCurrent(OperationKind kind, quint64 sessionId, quint64 operationId) const;
       
     void setupUI();
 
@@ -122,6 +129,9 @@ private:
 
       
     void updateStatistics();
+
+     
+    QSet<QString> currentSelectionIdSet() const;
 
       
     void loadTasksToSelectionList();
@@ -163,7 +173,9 @@ private:
     void updatePreviewPaginationWidget();
     
       
-    void refreshPreview();
+    bool refreshPreview(int page);
+    
+    void rollbackPreviewPage();
     
       
     void showTaskPage(int page);
@@ -184,7 +196,7 @@ private:
     TaskQueryParams buildTaskQueryParams() const;
 
       
-    ProgressCallback createProgressCallback();
+    ProgressCallback createProgressCallback(quint64 sessionId, quint64 operationId);
 
       
     void updateProgressDisplay(int permille, const QString& phaseText);
@@ -237,12 +249,25 @@ private:
     QElapsedTimer m_progressStartTime;           
     std::shared_ptr<std::atomic<bool>> m_cancelOperation;   
                                                              
-    std::atomic<bool> m_shuttingDown{false};      
+    struct AsyncState {
+        std::atomic<bool> shuttingDown{false};
+        std::atomic<quint64> sessionId{0};
+    };
+    std::shared_ptr<AsyncState> m_asyncState;     
+    QThreadPool m_operationPool;                  
+    QFuture<void> m_taskFuture;
+    QFuture<void> m_fileFuture;
+    QFuture<void> m_reportFuture;
+    quint64 m_sessionId = 0;
+    quint64 m_taskOperationId = 0;
+    quint64 m_fileOperationId = 0;
+    quint64 m_reportOperationId = 0;
     
     
     QWidget* m_previewPaginationWidget;     
     PaginationBar* m_previewPaginationBar = nullptr;
     int m_previewFilePage;                  
+    int m_previewDisplayedPage = 0;          
     int m_previewFileTotalPages;            
     int m_previewFilePageSize;              
     int m_previewTotalFiles;                

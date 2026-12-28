@@ -40,7 +40,6 @@ public:
             "  color: #cccccc;"
             "  border: 1px solid #3c3c3c;"
             "  border-radius: 2px;"
-            "  font-size: 12px;"
             "  font-weight: bold;"
             "  padding: 0px 2px;"
             "}"
@@ -48,6 +47,9 @@ public:
             "  border: 1px solid #7c4dff;"
             "}"
         );
+        QFont initialEditFont = m_edit->font();
+        initialEditFont.setPixelSize(12);
+        m_edit->setFont(initialEditFont);
 
         
         QFontMetrics editFm(m_edit->font());
@@ -57,9 +59,12 @@ public:
         m_suffixLabel = new QLabel(this);
         m_suffixLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
         m_suffixLabel->setStyleSheet(
-            "color: #cccccc; font-size: 12px; font-weight: bold; "
+            "color: #cccccc; font-weight: bold; "
             "background: transparent; border: none;"
         );
+        QFont initialSuffixFont = m_suffixLabel->font();
+        initialSuffixFont.setPixelSize(12);
+        m_suffixLabel->setFont(initialSuffixFont);
         m_suffixLabel->setText("/ 1");
 
         
@@ -72,7 +77,7 @@ public:
         layout->addWidget(m_suffixLabel);
         layout->addStretch();
 
-        m_defaultFontSize = m_edit->font().pointSize() > 0 ? m_edit->font().pointSize() : 9;
+        m_defaultFontSize = m_edit->font().pixelSize() > 0 ? m_edit->font().pixelSize() : 12;
         setFixedWidth(defaultEditWidth + suffixMinWidth + 10);
 
         
@@ -98,12 +103,12 @@ public:
             QFont editFont = m_edit->font();
             QFont suffixFont = m_suffixLabel->font();
             for (int sz = m_defaultFontSize - 1; sz >= 7; --sz) {
-                editFont.setPointSize(sz);
+                editFont.setPixelSize(sz);
                 QFontMetrics fm(editFont);
                 int needed = fm.horizontalAdvance(QString(maxDigits, '9')) + 12;
                 
                 QFont baseFont = m_edit->font();
-                baseFont.setPointSize(m_defaultFontSize);
+                baseFont.setPixelSize(m_defaultFontSize);
                 QFontMetrics baseFm(baseFont);
                 int baseWidth = baseFm.horizontalAdvance("99999") + 12;
                 if (needed <= baseWidth) {
@@ -112,27 +117,31 @@ public:
                 }
                 fontSize = sz;
             }
-            editFont.setPointSize(fontSize);
-            suffixFont.setPointSize(fontSize);
+            editFont.setPixelSize(fontSize);
+            suffixFont.setPixelSize(fontSize);
             m_edit->setFont(editFont);
             m_suffixLabel->setFont(suffixFont);
         } else {
             
             QFont editFont = m_edit->font();
             QFont suffixFont = m_suffixLabel->font();
-            editFont.setPointSize(m_defaultFontSize);
-            suffixFont.setPointSize(m_defaultFontSize);
+            editFont.setPixelSize(m_defaultFontSize);
+            suffixFont.setPixelSize(m_defaultFontSize);
             m_edit->setFont(editFont);
             m_suffixLabel->setFont(suffixFont);
         }
 
         
         int digits = qMax(5, maxDigits);
-        QFontMetrics editFm(m_edit->font());
+        QFont layoutEditFont = m_edit->font();
+        layoutEditFont.setPixelSize(m_defaultFontSize);
+        QFontMetrics editFm(layoutEditFont);
         int editWidth = editFm.horizontalAdvance(QString(digits, '9')) + 12;
         m_edit->setFixedWidth(editWidth);
 
-        QFontMetrics suffixFm(m_suffixLabel->font());
+        QFont layoutSuffixFont = m_suffixLabel->font();
+        layoutSuffixFont.setPixelSize(m_defaultFontSize);
+        QFontMetrics suffixFm(layoutSuffixFont);
         int suffixWidth = suffixFm.horizontalAdvance(QString("/ ") + QString(digits, '9')) + 4;
         m_suffixLabel->setMinimumWidth(suffixWidth);
 

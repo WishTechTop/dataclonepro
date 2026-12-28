@@ -41,7 +41,11 @@ public:
     struct LazyTabInfo {
         QString name;
         int totalFileCount = 0;
+        int successFileCount = 0;
+        int failedFileCount = 0;
         qint64 totalFileSize = 0;
+        qint64 failedFileSize = 0;   
+        qint64 copiedFileSize = -1; 
         ChecksumAlgorithm checksumType = ChecksumAlgorithm::XXH64;
         QDateTime startTime;
         QDateTime endTime;
@@ -60,7 +64,9 @@ public:
       
     void updateLazyTabCountsWithData(const QList<LazyTabInfo>& tabInfos,
                                       const QList<FileProgress>& firstPageData,
-                                      ChecksumAlgorithm checksumType);
+                                      ChecksumAlgorithm checksumType,
+                                      int expectedGeneration = -1);
+    int getLazyGeneration() const { return m_lazyGeneration; }
     
     
     void updateCopyProgress(int subTaskIndex, const QList<FileProgress>& files);
@@ -118,6 +124,8 @@ private:
     QWidget* createTableContainer(QTableWidget* table, int tabIndex);
     void populateCopyTable(QTableWidget* table, const QList<FileProgress>& files, ChecksumAlgorithm checksumType, int tabIndex);
     void populateLazyPage(int tabIndex);
+    
+    void updateLazySubTaskSummary(int index);
     void updateCopyTableInPlace(QTableWidget* table, const QList<FileProgress>& files, ChecksumAlgorithm checksumType, int tabIndex);
     void updateCopyTableColumnWidths(QTableWidget* table);
     void initializeAllTableColumnWidths();
@@ -161,6 +169,7 @@ private:
     int m_pageSize = 100;              
     QMap<int, int> m_currentPages;     
     QMap<int, int> m_totalPages;       
+    QSet<int> m_userPinnedTabs;        
     QMap<int, int> m_totalItems;       
     QMap<int, PaginationBar*> m_paginationBars;  
     
@@ -180,6 +189,8 @@ private:
     QSet<int> m_loadedTabs;                            
     QMap<int, int> m_pendingFetchPages;                
     int m_lazyGeneration = 0;                          
+    int m_pageFetchEpoch = 0;                          
+    int m_deferredFetchEpoch = 0;                      
     QList<QFuture<void>> m_pendingLazyFetches;         
     
     

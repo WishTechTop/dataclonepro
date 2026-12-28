@@ -636,8 +636,16 @@ DiskSpeedTestDialog::DiskSpeedTestDialog(QWidget *parent)
     connect(m_tester, &DiskSpeedTester::resumed, this, &DiskSpeedTestDialog::onResumed);
     connect(m_tester, &DiskSpeedTester::testStopped, this, [this]() {
         m_isRunning = false;
+        m_isStopping = false;
         updateStartButton();
         m_settingsBtn->setEnabled(true);
+        
+        if (m_pendingStartOnStop) {
+            m_pendingStartOnStop = false;
+            if (!m_closed) {
+                onStartStopClicked();
+            }
+        }
     });
     
     installDarkBackground(this);
@@ -650,6 +658,7 @@ DiskSpeedTestDialog::~DiskSpeedTestDialog()
 
 void DiskSpeedTestDialog::shutdown()
 {
+	m_pendingStartOnStop = false;
 	if (m_tester) {
 		m_tester->disconnect(this);
 		if (m_tester->isRunning()) {
@@ -662,12 +671,15 @@ void DiskSpeedTestDialog::shutdown()
 void DiskSpeedTestDialog::closeEvent(QCloseEvent* event)
 {
 	if (m_tester) {
-		m_tester->disconnect(this);
+		
+		
 		if (m_tester->isRunning()) {
 			m_tester->cancel();
 		}
 	}
 	m_isRunning = false;
+	m_closed = true;
+	m_pendingStartOnStop = false;
 	updateStartButton();
     
     
@@ -690,6 +702,7 @@ void DiskSpeedTestDialog::closeEvent(QCloseEvent* event)
 void DiskSpeedTestDialog::showEvent(QShowEvent* event)
 {
     setDarkWindowBackground(this);
+    m_closed = false;
     QDialog::showEvent(event);
     QTimer::singleShot(30, this, [this]() {
         showDarkWindow(this);
@@ -845,13 +858,15 @@ void DiskSpeedTestDialog::setupUI()
 }
 
 void DiskSpeedTestDialog::updateStartButton()
-{
-    if (m_isRunning) {
-        m_startBtn->setText(tr("Stop"));
-    } else {
-        m_startBtn->setText(tr("Start"));
+    {
+        if (m_isRunning) {
+            m_startBtn->setText(tr("Stop"));
+            m_startBtn->setEnabled(true);
+        } else {
+            m_startBtn->setText(tr("Start"));
+            m_startBtn->setEnabled(!m_isStopping);
+        }
     }
-}
 
 void DiskSpeedTestDialog::updateDriveLabelText(const QString& text)
 {
@@ -930,16 +945,20 @@ void DiskSpeedTestDialog::updateDriveLabelText(const QString& text)
 void DiskSpeedTestDialog::onStartStopClicked()
 {
     if (m_isRunning) {
+        m_pendingStartOnStop = false;
         m_tester->cancel();
         m_isRunning = false;
+        m_isStopping = true;
         updateStartButton();
-        m_settingsBtn->setEnabled(true);
+        m_settingsBtn->setEnabled(false);
         updateDriveLabelText(tr("Test stopped.\n%1 tests completed.").arg(m_testCount));
     } else {
         
-        if (m_tester->isRunning()) {
+        if (m_isStopping || m_tester->isRunning()) {
+            m_pendingStartOnStop = true;
             return;
         }
+        m_pendingStartOnStop = false;
 
         if (m_targetPath.isEmpty()) {
             onSelectDrive();
@@ -999,19 +1018,28 @@ void DiskSpeedTestDialog::onStressSizeChanged(QAction* action)
 
 void DiskSpeedTestDialog::onTestStarted()
 {
+    if (m_closed) return;
     updateDriveLabelText(tr("Testing: %1 (%2 GB)").arg(m_targetPath).arg(m_stressSizeGB));
 }
 
 void DiskSpeedTestDialog::onWriteProgressUpdated(int percentage)
 {
+    
+    
+    if (m_closed) return;
     if (percentage == 0) {
         m_writeGauge->resetProgress();
+        if (m_testCount < kDefaultMaxRounds) {
+            updateDriveLabelText(tr("Round %1 / %2\nTesting: %3 (%4 GB)")
+                .arg(m_testCount + 1).arg(kDefaultMaxRounds).arg(m_targetPath).arg(m_stressSizeGB));
+        }
     }
     m_writeGauge->setProgress(percentage);
 }
 
 void DiskSpeedTestDialog::onReadProgressUpdated(int percentage)
 {
+    if (m_closed) return;
     if (percentage == 0) {
         m_readGauge->resetProgress();
     }
@@ -1020,18 +1048,21 @@ void DiskSpeedTestDialog::onReadProgressUpdated(int percentage)
 
 void DiskSpeedTestDialog::onWriteSpeedUpdated(double speedMBps)
 {
+    if (m_closed) return;
     m_writeGauge->autoAdjustRange(speedMBps);
     m_writeGauge->setSpeed(speedMBps);
 }
 
 void DiskSpeedTestDialog::onReadSpeedUpdated(double speedMBps)
 {
+    if (m_closed) return;
     m_readGauge->autoAdjustRange(speedMBps);
     m_readGauge->setSpeed(speedMBps);
 }
 
 void DiskSpeedTestDialog::onAverageSpeedUpdated(double writeAvgMBps, double readAvgMBps, int testCount)
 {
+    if (m_closed) return;
     m_testCount = testCount;
     m_testCountLabel->setText(tr("Tests: %1").arg(testCount));
     
@@ -1056,8 +1087,8 @@ void DiskSpeedTestDialog::onAverageSpeedUpdated(double writeAvgMBps, double read
     
     m_writeGauge->setAverageSpeed(0);
     m_readGauge->setAverageSpeed(0);
-    updateDriveLabelText(tr("Round %1 / %2\nTest finished. %3 tests completed.")
-        .arg(testCount).arg(kDefaultMaxRounds).arg(testCount));
+    updateDriveLabelText(tr("Round %1 / %2\nTest finished.")
+        .arg(testCount).arg(kDefaultMaxRounds));
 }
 
 void DiskSpeedTestDialog::onTestCompleted(const SpeedTestResult& result)
@@ -1071,16 +1102,19 @@ void DiskSpeedTestDialog::onError(const QString& error)
     m_isRunning = false;
     updateStartButton();
     m_settingsBtn->setEnabled(true);
+    if (m_closed) return;
     updateDriveLabelText(tr("Error: %1").arg(error));
 }
 
 void DiskSpeedTestDialog::onPaused()
 {
+    if (m_closed) return;
     updateDriveLabelText(tr("Paused - %1 tests completed").arg(m_testCount));
 }
 
 void DiskSpeedTestDialog::onResumed()
 {
+    if (m_closed) return;
     updateDriveLabelText(tr("Testing: %1").arg(m_targetPath));
 }
 

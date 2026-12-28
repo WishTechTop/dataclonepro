@@ -45,6 +45,8 @@ SettingsDialog::SettingsDialog(QWidget* parent)
 	setMinimumSize(650, 550);
 	setupUI();
 	installDarkBackground(this);
+	
+	loadChecksumSettings();
 }
 
 SettingsDialog::~SettingsDialog() = default;
@@ -516,6 +518,8 @@ void SettingsDialog::onRecordFileDetailsToggled(bool checked)
 
 void SettingsDialog::onTestEmailClicked()
 {
+	if (m_emailTestBusy || m_shuttingDown.load(std::memory_order_acquire)) return;
+
 	QString smtpServer = m_smtpServerEdit->text().trimmed();
 	QString recipient = m_recipientEmailEdit->text().trimmed();
 	QString username = m_emailUsernameEdit->text().trimmed();
@@ -533,6 +537,7 @@ void SettingsDialog::onTestEmailClicked()
 	resetFieldStyle(m_emailPasswordEdit);
 	resetFieldStyle(m_recipientEmailEdit);
 
+	m_emailErrorLabel->setStyleSheet("color: #e8a855; padding: 4px 0px;");
 	m_emailErrorLabel->setVisible(false);
 
 	QString password = m_emailPasswordEdit->text().trimmed();
@@ -596,15 +601,35 @@ void SettingsDialog::onTestEmailClicked()
 
 	int smtpPort = m_smtpPortCombo->currentData().toInt();
 
+	m_emailTestBusy = true;
+	const quint64 testGeneration = ++m_emailTestGeneration;
 	m_testEmailBtn->setEnabled(false);
 	m_testEmailBtn->setText(tr("Checking..."));
 
 	QString capturedSmtpServer = smtpServer;
 	int capturedSmtpPort = smtpPort;
 
+	
+	NotificationConfig testConfig;
+	testConfig.emailEnabled = true;
+	testConfig.smtpServer = smtpServer;
+	testConfig.smtpPort = smtpPort;
+	testConfig.emailUsername = username;
+	testConfig.emailPassword = password;
+	testConfig.recipientEmail = recipient;
+
 	QPointer<SettingsDialog> self = this;
-	(void)QtConcurrent::run([self, capturedSmtpServer, capturedSmtpPort]() {
-		if (!self || self->m_shuttingDown.load(std::memory_order_acquire)) return;
+	(void)QtConcurrent::run([self, capturedSmtpServer, capturedSmtpPort, testConfig, testGeneration]() {
+		if (!self) return;
+		if (self->m_shuttingDown.load(std::memory_order_acquire)) {
+			QMetaObject::invokeMethod(self, [self, testGeneration]() {
+				if (!self || self->m_emailTestGeneration != testGeneration) return;
+				self->m_emailTestBusy = false;
+				self->updateEmailControlsState();
+				self->m_testEmailBtn->setText(SettingsDialog::tr("Test Email"));
+			}, Qt::QueuedConnection);
+			return;
+		}
 		QTcpSocket socket;
 		socket.connectToHost(capturedSmtpServer, capturedSmtpPort);
 		bool connected = socket.waitForConnected(5000);
@@ -613,12 +638,13 @@ void SettingsDialog::onTestEmailClicked()
 			socket.waitForDisconnected(1000);
 		}
 
-		QMetaObject::invokeMethod(self, [self, connected, capturedSmtpServer, capturedSmtpPort]() {
-			if (!self) return;
+		QMetaObject::invokeMethod(self, [self, connected, capturedSmtpServer, capturedSmtpPort, testConfig, testGeneration]() {
+			if (!self || self->m_emailTestGeneration != testGeneration) return;
 			if (!connected) {
 				
 				
 				
+				self->m_emailTestBusy = false;
 				self->updateEmailControlsState();
 				self->m_testEmailBtn->setText(SettingsDialog::tr("Test Email"));
 				self->m_emailErrorLabel->setText(SettingsDialog::tr("Cannot connect to SMTP server. Please check your network connection, SMTP server address and port. (Server: %1, Port: %2)").arg(capturedSmtpServer).arg(capturedSmtpPort));
@@ -628,26 +654,22 @@ void SettingsDialog::onTestEmailClicked()
 
 			self->m_testEmailBtn->setText(SettingsDialog::tr("Sending..."));
 
-			NotificationConfig testConfig;
-			testConfig.emailEnabled = true;
-			testConfig.smtpServer = capturedSmtpServer;
-			testConfig.smtpPort = capturedSmtpPort;
-			testConfig.emailUsername = self->m_emailUsernameEdit->text().trimmed();
-			testConfig.emailPassword = self->m_emailPasswordEdit->text().trimmed();
-			testConfig.recipientEmail = self->m_recipientEmailEdit->text().trimmed();
-
-			NotificationService* testService = new NotificationService(testConfig, self);
+			QPointer<NotificationService> testService = new NotificationService(testConfig, self);
 
 			auto signalEmitted = QSharedPointer<bool>::create(false);
 
-			connect(testService, &NotificationService::notificationSent, self, [self, testService, signalEmitted](const QString& type) {
+			connect(testService, &NotificationService::notificationSent, self, [self, testService, signalEmitted, testGeneration](const QString& type) {
 				Q_UNUSED(type);
-				if (!self) return;
+				if (!self || self->m_emailTestGeneration != testGeneration) {
+					if (testService) testService->deleteLater();
+					return;
+				}
 				if (*signalEmitted) return;
 				*signalEmitted = true;
 				
 				
 				
+				self->m_emailTestBusy = false;
 				self->updateEmailControlsState();
 				self->m_testEmailBtn->setText(SettingsDialog::tr("Test Email"));
 				self->m_emailErrorLabel->setStyleSheet("color: #4CAF50; padding: 4px 0px;");
@@ -656,14 +678,18 @@ void SettingsDialog::onTestEmailClicked()
 				testService->deleteLater();
 			});
 
-			connect(testService, &NotificationService::notificationFailed, self, [self, testService, signalEmitted](const QString& type, const QString& error) {
+			connect(testService, &NotificationService::notificationFailed, self, [self, testService, signalEmitted, testGeneration](const QString& type, const QString& error) {
 				Q_UNUSED(type);
-				if (!self) return;
+				if (!self || self->m_emailTestGeneration != testGeneration) {
+					if (testService) testService->deleteLater();
+					return;
+				}
 				if (*signalEmitted) return;
 				*signalEmitted = true;
 				
 				
 				
+				self->m_emailTestBusy = false;
 				self->updateEmailControlsState();
 				self->m_testEmailBtn->setText(SettingsDialog::tr("Test Email"));
 				self->m_emailErrorLabel->setStyleSheet("color: #e8a855; padding: 4px 0px;");
@@ -672,13 +698,17 @@ void SettingsDialog::onTestEmailClicked()
 				testService->deleteLater();
 			});
 
-			QTimer::singleShot(30000, self, [self, testService, signalEmitted]() {
-				if (!self) return;
+			QTimer::singleShot(30000, self, [self, testService, signalEmitted, testGeneration]() {
+				if (!self || self->m_emailTestGeneration != testGeneration) {
+					if (testService) testService->deleteLater();
+					return;
+				}
 				if (*signalEmitted) return;
 				*signalEmitted = true;
 				
 				
 				
+				self->m_emailTestBusy = false;
 				self->updateEmailControlsState();
 				self->m_testEmailBtn->setText(SettingsDialog::tr("Test Email"));
 				self->m_emailErrorLabel->setStyleSheet("color: #e8a855; padding: 4px 0px;");
@@ -705,7 +735,7 @@ void SettingsDialog::updateEmailControlsState()
 	m_emailUsernameEdit->setEnabled(enabled);
 	m_emailPasswordEdit->setEnabled(enabled);
 	m_recipientEmailEdit->setEnabled(enabled);
-	m_testEmailBtn->setEnabled(enabled);
+	m_testEmailBtn->setEnabled(enabled && !m_emailTestBusy);
 }
 
 
@@ -1010,7 +1040,35 @@ void SettingsDialog::saveChecksumSettings()
 void SettingsDialog::closeEvent(QCloseEvent* event)
 {
 	m_shuttingDown.store(true, std::memory_order_release);
+	
+	
+	++m_emailTestGeneration;
+	m_emailTestBusy = false;
+	m_testEmailBtn->setText(tr("Test Email"));
+	
+	updateEmailControlsState();
 	event->accept();
+}
+
+void SettingsDialog::done(int result)
+{
+	
+	
+	if (result == QDialog::Accepted) {
+#ifdef Q_OS_WIN
+		if (m_emailPasswordEdit->text().toStdWString().size() > 1280) {
+			m_emailErrorLabel->setText(tr("Password is too long: Windows Credential Manager allows at most 1280 characters."));
+			m_emailErrorLabel->setVisible(true);
+			m_emailPasswordEdit->setFocus();
+			return;
+		}
+#endif
+	}
+	++m_emailTestGeneration;
+	m_emailTestBusy = false;
+	m_testEmailBtn->setText(tr("Test Email"));
+	updateEmailControlsState();
+	QDialog::done(result);
 }
 
 void SettingsDialog::showEvent(QShowEvent* event)

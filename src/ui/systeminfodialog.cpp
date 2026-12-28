@@ -182,6 +182,12 @@ SystemInfoWorker::~SystemInfoWorker() = default;
 
 void SystemInfoWorker::collectInfo()
 {
+    
+    struct FinishNotifier {
+        SystemInfoWorker* worker;
+        ~FinishNotifier() { emit worker->collectionFinished(); }
+    } finishNotifier{this};
+
     if (m_cancelled.load()) return;
     SystemInfoData data;
     
@@ -504,7 +510,10 @@ SystemInfoDialog::SystemInfoDialog(QWidget *parent)
     
     m_worker->moveToThread(m_workerThread);
     connect(m_workerThread, &QThread::finished, m_worker, &QObject::deleteLater);
-    connect(m_worker, &SystemInfoWorker::infoCollected, this, &SystemInfoDialog::onInfoCollected);
+    connect(m_worker, &SystemInfoWorker::infoCollected, this, &SystemInfoDialog::onInfoCollected,
+            Qt::UniqueConnection);
+    connect(m_worker, &SystemInfoWorker::collectionFinished, this, &SystemInfoDialog::onCollectionFinished,
+            Qt::UniqueConnection);
     
     m_workerThread->start();
     
@@ -559,7 +568,9 @@ void SystemInfoDialog::closeEvent(QCloseEvent* event)
     m_updateTimer->stop();
     if (m_worker) {
         m_worker->cancel();
-        m_worker->disconnect(this);
+        
+        disconnect(m_worker, &SystemInfoWorker::infoCollected,
+                   this, &SystemInfoDialog::onInfoCollected);
     }
     event->accept();
 }
@@ -568,6 +579,11 @@ void SystemInfoDialog::showEvent(QShowEvent* event)
 {
     setDarkWindowBackground(this);
     QDialog::showEvent(event);
+    if (m_worker) {
+        m_worker->cancel(false);
+        connect(m_worker, &SystemInfoWorker::infoCollected,
+                this, &SystemInfoDialog::onInfoCollected, Qt::UniqueConnection);
+    }
     if (m_updateTimer && !m_updateTimer->isActive()) {
         m_updateTimer->start(1000);
         requestUpdate();
@@ -579,8 +595,17 @@ void SystemInfoDialog::showEvent(QShowEvent* event)
 
 void SystemInfoDialog::requestUpdate()
 {
-    if (m_worker) m_worker->cancel(false);
-    QMetaObject::invokeMethod(m_worker, "collectInfo", Qt::QueuedConnection);
+    if (!m_worker || m_updateInFlight) return;
+    m_worker->cancel(false);
+    m_updateInFlight = true;
+    if (!QMetaObject::invokeMethod(m_worker, "collectInfo", Qt::QueuedConnection)) {
+        m_updateInFlight = false;
+    }
+}
+
+void SystemInfoDialog::onCollectionFinished()
+{
+    m_updateInFlight = false;
 }
 
 void SystemInfoDialog::onInfoCollected(const SystemInfoData& data)
@@ -588,11 +613,12 @@ void SystemInfoDialog::onInfoCollected(const SystemInfoData& data)
     
     
     
-    m_cpuBar->setValue(data.cpuUsage);
+    m_cpuBar->setValue(static_cast<int>(qBound(0.0, static_cast<double>(data.cpuUsage), 100.0)));
     m_cpuBar->setValueText("");
     m_cpuDetailLabel->setText(data.cpuInfo);
     m_cpuDetailLabel->setToolTip(data.cpuInfo);
-    m_cpuPercentLabel->setText(QString("%1%").arg(data.cpuUsage, 0, 'f', 1));
+    
+    m_cpuPercentLabel->setText(QString("%1%").arg(qBound(0.0, static_cast<double>(data.cpuUsage), 100.0), 0, 'f', 1));
     
     
     m_memoryBar->setValue(data.memoryUsage);
@@ -629,6 +655,7 @@ void SystemInfoDialog::onInfoCollected(const SystemInfoData& data)
     if (data.networkInfo.isEmpty()) {
         m_networkBar->setLabel(tr("Usage"));
         m_networkDetailLabel->setText(tr("No active network"));
+        m_networkDetailLabel->setToolTip(QString());
         m_networkSpeedLabel->setText("");
     } else {
         m_networkBar->setLabel(tr("Usage"));
